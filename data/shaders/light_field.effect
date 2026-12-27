@@ -1,0 +1,307 @@
+// OBS Plexus Glow (v1.0.0) — HDR Dual-Kawase Light-Field, Shadow & God-Rays Shader
+// Self-contained HLSL .effect (no #include).
+
+uniform float4x4 ViewProj;
+uniform texture2d input_tex;
+uniform texture2d coverage_tex;
+uniform texture2d aux_policy_tex;
+uniform texture2d canopy_tex;
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+
+uniform float2 texel_size = {0.001, 0.001};
+uniform float spread_offset = 1.5;
+uniform float glow_threshold = 0.72;
+uniform float mix_prev_weight = 0.5;
+uniform float mix_curr_weight = 0.5;
+uniform texture2d prev_tex;
+
+// Shadow field params
+uniform float2 canvas_size = {1280.0, 720.0};
+uniform float subject_plane_scale = 0.82;
+uniform float2 light_pos = {0.5, 0.35};
+uniform float2 light_emitter = {0.5, 0.35};
+uniform float3 light_axis = {0.0, 0.0, -1.0};
+uniform float light_height = 1.1;
+uniform float2 light_travel = {0.0, 1.0};
+uniform float light_size = 0.5;
+uniform float light_softness = 0.35;
+uniform float shadow_follow = 1.0;
+uniform float shadow_scale = 1.0;
+uniform float2 shadow_offset = {0.02, 0.02};
+uniform float2 shadow_blur_step = {0.002, 0.0};
+uniform float shadow_blur_sigma = 2.0;
+
+// Volumetric God Rays params
+uniform int light_mode = 0;
+uniform int gobo_mode = 0;
+uniform int has_aux_policy = 0;
+uniform int has_canopy = 0;
+uniform int custom_gobo_style = 0;
+uniform float gobo_scale = 1.0;
+uniform float gobo_amount = 0.85;
+uniform float slat_count = 10.0;
+uniform float slat_open = 0.45;
+uniform float slat_fan = 0.15;
+uniform float caustic_time = 0.0;
+uniform float light_coverage_full = 0.0;
+uniform float rays_width = 0.35;
+uniform float rays_detail = 0.8;
+uniform float rays_time = 0.0;
+uniform float rays_drift = 0.3;
+uniform float rays_opposing = 0.5;
+uniform float rays_fading = 0.3;
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v)
+{
+    VertData o;
+    o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+    o.uv = v.uv;
+    return o;
+}
+
+float3 med3(float3 a, float3 b, float3 c)
+{
+    return a + b + c - min(a, min(b, c)) - max(a, max(b, c));
+}
+
+float3 sample_emissive(float2 uv)
+{
+    float4 p = input_tex.SampleLevel(linear_clamp, uv, 0.0);
+    return max(p.rgb, 0.0) * p.a;
+}
+
+float3 median_prefilter(float2 uv)
+{
+    float2 dx = float2(texel_size.x, 0.0);
+    float2 dy = float2(0.0, texel_size.y);
+    float3 h = med3(sample_emissive(uv), sample_emissive(uv - dx), sample_emissive(uv + dx));
+    return med3(h, sample_emissive(uv - dy), sample_emissive(uv + dy));
+}
+
+float4 PSExtractMonitor(VertData v) : TARGET
+{
+    float3 rgb = median_prefilter(v.uv);
+    float prod = (has_aux_policy != 0)
+        ? saturate(aux_policy_tex.SampleLevel(linear_clamp, v.uv, 0.0).r)
+        : 1.0;
+    return float4(rgb * prod, 1.0);
+}
+
+float4 PSExtractHighlight(VertData v) : TARGET
+{
+    float3 rgb = median_prefilter(v.uv);
+    float prod = (has_aux_policy != 0)
+        ? saturate(aux_policy_tex.SampleLevel(linear_clamp, v.uv, 0.0).r)
+        : 1.0;
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    float cutoff = max(glow_threshold, 0.0);
+    float excess = max(peak - cutoff, 0.0);
+    if (cutoff > 1e-4) {
+        float half_k = 0.5 * cutoff + 1e-4;
+        float kp = clamp(peak - cutoff + half_k, 0.0, 2.0 * half_k);
+        excess = max(excess, kp * kp / (4.0 * half_k));
+    }
+    float w = (peak > 1e-5) ? saturate(excess / peak) : 0.0;
+    return float4(rgb * (w * prod), 1.0);
+}
+
+float4 PSKawaseDownFirst(VertData v) : TARGET
+{
+    float2 d = texel_size * spread_offset;
+    float3 c0 = input_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb;
+    float3 c1 = input_tex.SampleLevel(linear_clamp, v.uv + float2(-d.x, -d.y), 0.0).rgb;
+    float3 c2 = input_tex.SampleLevel(linear_clamp, v.uv + float2( d.x, -d.y), 0.0).rgb;
+    float3 c3 = input_tex.SampleLevel(linear_clamp, v.uv + float2(-d.x,  d.y), 0.0).rgb;
+    float3 c4 = input_tex.SampleLevel(linear_clamp, v.uv + float2( d.x,  d.y), 0.0).rgb;
+
+    // Karis firefly suppression weights
+    float w0 = 2.0 / (1.0 + max(c0.r, max(c0.g, c0.b)));
+    float w1 = 1.0 / (1.0 + max(c1.r, max(c1.g, c1.b)));
+    float w2 = 1.0 / (1.0 + max(c2.r, max(c2.g, c2.b)));
+    float w3 = 1.0 / (1.0 + max(c3.r, max(c3.g, c3.b)));
+    float w4 = 1.0 / (1.0 + max(c4.r, max(c4.g, c4.b)));
+    float ws = max(w0 + w1 + w2 + w3 + w4, 1e-5);
+    return float4((c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / ws, 1.0);
+}
+
+float4 PSKawaseDown(VertData v) : TARGET
+{
+    float2 d = texel_size * spread_offset;
+    float3 sum = input_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb * 4.0;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2(-d.x, -d.y), 0.0).rgb;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2( d.x, -d.y), 0.0).rgb;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2(-d.x,  d.y), 0.0).rgb;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2( d.x,  d.y), 0.0).rgb;
+    return float4(sum * 0.125, 1.0);
+}
+
+float4 PSKawaseUpMix(VertData v) : TARGET
+{
+    float2 d = texel_size * spread_offset;
+    float3 sum = input_tex.SampleLevel(linear_clamp, v.uv + float2(-d.x * 2.0, 0.0), 0.0).rgb;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2(-d.x,  d.y), 0.0).rgb * 2.0;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2( 0.0,  d.y * 2.0), 0.0).rgb;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2( d.x,  d.y), 0.0).rgb * 2.0;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2( d.x * 2.0, 0.0), 0.0).rgb;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2( d.x, -d.y), 0.0).rgb * 2.0;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2( 0.0, -d.y * 2.0), 0.0).rgb;
+    sum += input_tex.SampleLevel(linear_clamp, v.uv + float2(-d.x, -d.y), 0.0).rgb * 2.0;
+    float3 up = sum / 12.0;
+    float3 prev = prev_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb;
+    return float4(prev * mix_prev_weight + up * mix_curr_weight, 1.0);
+}
+
+// -------------------------------------------------------------------------
+// 3D Projected Shadow Capture + Separable Out-Of-Bounds-Zero Blur
+// -------------------------------------------------------------------------
+float2 shadow_proj_uv(float2 uv)
+{
+    float follow = saturate(shadow_follow);
+    float sc = max(0.25, lerp(shadow_scale, 1.0, follow) / lerp(1.0, subject_plane_scale, follow));
+    float2 metric = float2(canvas_size.x / max(canvas_size.y, 1.0), 1.0);
+    float2 pivot = lerp(float2(0.5, 0.5), light_emitter, follow);
+    return pivot + (uv - pivot - shadow_offset / metric * (1.0 - follow)) / sc;
+}
+
+float cov_at(float2 uv)
+{
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+        return 0.0;
+    return saturate(coverage_tex.SampleLevel(linear_clamp, uv, 0.0).r);
+}
+
+float4 PSShadowCapture(VertData v) : TARGET
+{
+    float2 d = texel_size * 0.25;
+    float s = cov_at(shadow_proj_uv(v.uv + float2(-d.x, -d.y)));
+    s += cov_at(shadow_proj_uv(v.uv + float2( d.x, -d.y)));
+    s += cov_at(shadow_proj_uv(v.uv + float2(-d.x,  d.y)));
+    s += cov_at(shadow_proj_uv(v.uv + float2( d.x,  d.y)));
+    return float4(s * 0.25, 0.0, 0.0, 1.0);
+}
+
+float4 PSShadowBlur(VertData v) : TARGET
+{
+    float sum = 0.0;
+    float wsum = 0.0;
+    float sig = max(shadow_blur_sigma, 0.5);
+    int rad = min(16, max(1, (int)ceil(sig * 2.5)));
+    [loop]
+    for (int i = -rad; i <= rad; ++i) {
+        float w = exp(-0.5 * (float)(i * i) / (sig * sig));
+        float2 uv = v.uv + (float)i * shadow_blur_step;
+        float val = (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0)
+            ? input_tex.SampleLevel(linear_clamp, uv, 0.0).r : 0.0;
+        sum += val * w;
+        wsum += w;
+    }
+    return float4(sum / max(wsum, 1e-5), 0.0, 0.0, 1.0);
+}
+
+// -------------------------------------------------------------------------
+// 16-Step Volumetric God Rays
+// -------------------------------------------------------------------------
+float ray_hash(float x)
+{
+    return frac(sin(x * 113.37 + 19.19) * 31971.731);
+}
+
+float ray_noise(float2 p)
+{
+    float2 cell = floor(p);
+    float2 f = frac(p);
+    float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float k = cell.x + cell.y * 59.0;
+    return lerp(lerp(ray_hash(k), ray_hash(k + 1.0), w.x),
+                lerp(ray_hash(k + 59.0), ray_hash(k + 60.0), w.x), w.y);
+}
+
+float4 PSGodRaysCapture(VertData v) : TARGET
+{
+    float plane = subject_plane_scale;
+    float mid = 0.5 * (plane + 1.0);
+    float2 metric = float2(canvas_size.x / max(canvas_size.y, 1.0), 1.0);
+
+    // Light envelope at mid plane
+    float env = 1.0;
+    if (light_mode == 0) {
+        float3 ray = float3((v.uv - light_emitter) * metric, -light_height * mid);
+        float along = dot(ray, light_axis);
+        float perp = length(ray - light_axis * along);
+        float ref_d = light_height / max(-light_axis.z, 0.001);
+        float dist = perp * ref_d / max(along, 1e-4);
+        float feather = max(0.01, light_size * light_softness * 0.25);
+        env = 1.0 - smoothstep(light_size - feather, light_size + feather, dist);
+    } else {
+        float2 p = (v.uv - light_pos) * metric - light_travel * (1.0 - mid) * 0.8;
+        float across = dot(p, float2(light_travel.y, -light_travel.x));
+        float feather = max(0.01, light_size * light_softness);
+        env = lerp(1.0 - smoothstep(light_size - feather, light_size + feather, abs(across)), 1.0, light_coverage_full);
+    }
+
+    // Animated aperture noise
+    float2 dcoord = (v.uv - light_pos) * metric;
+    float u = dot(dcoord, float2(light_travel.y, -light_travel.x)) / max(rays_width, 0.05) * 4.2;
+    float v_c = dot(dcoord, light_travel);
+    float drift = rays_drift * sin(rays_time * 0.7) * 2.0;
+    float broad = ray_noise(float2(u + drift + 17.2, v_c * 0.6 + rays_time * 0.15 * rays_fading));
+    float fine = ray_noise(float2(u * 2.7 + 41.7 + drift * (1.0 - 2.0 * rays_opposing), v_c * 1.3 - rays_time * 0.35 * rays_fading));
+    float aperture = lerp(1.0, smoothstep(0.2, 0.8, 0.8 * broad + 0.2 * fine), rays_detail);
+
+    // Modulate god-ray aperture with active gobo (Canopy, Blinds, Cyber Grid, Caustics, Custom Image)
+    if (gobo_mode == 1 && has_canopy != 0) {
+        float2 cuv = dcoord / max(light_size * 2.0, 0.05) * float2(0.5625, 1.0) + 0.5;
+        float c_med = canopy_tex.SampleLevel(linear_clamp, cuv, 0.0).g;
+        aperture *= lerp(1.0, c_med, gobo_amount);
+    } else if (gobo_mode == 2) {
+        float fan = 1.0 + slat_fan * max(v_c + 0.5, 0.0) * 0.55;
+        float slit = 1.0 - smoothstep(slat_open * 0.5 - 0.08, slat_open * 0.5 + 0.08, abs(frac((v_c / fan) * slat_count * 0.5 * gobo_scale) - 0.5));
+        aperture *= lerp(1.0, slit, gobo_amount);
+    } else if (gobo_mode == 3) {
+        float2 q = float2(dot(dcoord, float2(light_travel.y, -light_travel.x)), v_c) * max(slat_count * 0.35, 1.5) * gobo_scale;
+        float2 f = abs(frac(q) - 0.5);
+        float hw = clamp(slat_open * 0.45, 0.04, 0.46);
+        float grid = saturate(max(1.0 - smoothstep(hw - 0.08, hw + 0.08, f.x),
+                                  (1.0 - smoothstep(hw * 0.65 - 0.08, hw * 0.65 + 0.08, f.y)) * 0.6));
+        aperture *= lerp(1.0, grid, gobo_amount);
+    } else if (gobo_mode == 4) {
+        float2 q = float2(dot(dcoord, float2(light_travel.y, -light_travel.x)), v_c) * 3.8 * gobo_scale;
+        float cwave = 0.5 + 0.5 * sin(q.x * 2.1 + caustic_time) * cos(q.y * 1.9 - caustic_time * 0.8);
+        aperture *= lerp(1.0, smoothstep(0.25, 0.9, cwave), gobo_amount);
+    } else if (gobo_mode == 5 && has_canopy != 0) {
+        float2 gc = float2(dot(dcoord, float2(light_travel.y, -light_travel.x)), v_c);
+        float2 guv = (gc / max(light_size * 2.0, 0.05)) / max(gobo_scale, 0.1) + 0.5;
+        float4 px = canopy_tex.SampleLevel(linear_clamp, guv, 0.0);
+        float l = dot(px.rgb / max(px.a, 1e-4), float3(0.2126, 0.7152, 0.0722));
+        float m = (custom_gobo_style == 1) ? (1.0 - px.a) : ((custom_gobo_style == 2) ? px.a : (px.a * l));
+        aperture *= lerp(1.0, saturate(m), gobo_amount);
+    }
+
+    // 16-step occlusion march between subject plane and wall
+    float occ = 0.0;
+    [unroll]
+    for (int i = 0; i < 16; ++i) {
+        float t = lerp(plane, 1.0, ((float)i + 0.5) / 16.0);
+        float2 cross_uv = (light_mode == 0)
+            ? (light_emitter + (v.uv - light_emitter) * (plane / t))
+            : (v.uv - light_travel * (t - plane) * 0.8 / metric);
+        occ += 1.0 - cov_at(cross_uv);
+    }
+
+    return float4((occ / 16.0) * env * aperture, 0.0, 0.0, 1.0);
+}
+
+technique ExtractMonitor   { pass { vertex_shader = VSDefault(v); pixel_shader = PSExtractMonitor(v); } }
+technique ExtractHighlight { pass { vertex_shader = VSDefault(v); pixel_shader = PSExtractHighlight(v); } }
+technique KawaseDownFirst  { pass { vertex_shader = VSDefault(v); pixel_shader = PSKawaseDownFirst(v); } }
+technique KawaseDown       { pass { vertex_shader = VSDefault(v); pixel_shader = PSKawaseDown(v); } }
+technique KawaseUpMix      { pass { vertex_shader = VSDefault(v); pixel_shader = PSKawaseUpMix(v); } }
+technique ShadowCapture    { pass { vertex_shader = VSDefault(v); pixel_shader = PSShadowCapture(v); } }
+technique ShadowBlur       { pass { vertex_shader = VSDefault(v); pixel_shader = PSShadowBlur(v); } }
+technique GodRaysCapture   { pass { vertex_shader = VSDefault(v); pixel_shader = PSGodRaysCapture(v); } }

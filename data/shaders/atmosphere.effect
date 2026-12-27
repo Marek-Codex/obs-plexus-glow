@@ -1,0 +1,451 @@
+// OBS Plexus Glow (v1.0.0) — 3D Depth-Participating Atmosphere Shader
+// 11 analytical shapes (including Heart SDF, Star SDF, 4 fractured Embers, Sakura Petal,
+// Bokeh Disc, Rain Streak w/ sheen, Custom 4x4 Sprite Atlas), Subject occlusion,
+// Scene Light reception, 3D Particle Cast-Light field, Rain Splashes, and Depth Guide.
+// Self-contained HLSL .effect (no #include).
+
+uniform float4x4 ViewProj;
+uniform float4x4 particle_transform;
+uniform float2 canvas_size = {1280.0, 720.0};
+uniform float4 particle_crop = {0.0, 0.0, 1920.0, 1080.0};
+
+uniform texture2d coverage_tex;
+uniform texture2d scene_tex;
+uniform texture2d sprite_atlas_tex;
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+
+uniform int particle_shape = 0;
+uniform float particle_size = 3.5;
+uniform float particle_size_variation = 0.65;
+uniform float particle_opacity = 0.85;
+uniform float particle_body = 0.35;
+uniform float particle_emission = 0.6;
+uniform float3 particle_color = {1.0, 0.96, 0.88};
+uniform float3 particle_end_color = {0.15, 0.14, 0.13};
+uniform int particle_cool_to_ash = 0;
+uniform int particle_cool_glow = 0;
+uniform float particle_depth_scale = 1.0;
+uniform float particle_softness = 1.2;
+uniform float particle_seed = 42.0;
+uniform float particle_time = 0.0;
+uniform float subject_plane_scale = 0.82;
+uniform int has_subject = 0;
+uniform int symbol_style = 0;      // 0=Original, 1=TintedGlow
+
+// Rain params
+uniform float rain_length = 36.0;
+uniform float rain_sheen = 0.5;
+uniform float rain_shimmer = 1.0;
+
+// Audio Beat Flare
+uniform float audio_boost = 1.0;
+uniform float audio_pulse = 0.0;
+
+// Scene light reception
+uniform int light_active = 0;
+uniform float3 light_color = {1.0, 0.95, 0.88};
+uniform float light_energy = 0.4;
+uniform float2 light_pos = {0.5, 0.35};
+uniform float light_size = 0.5;
+uniform float light_response = 1.0;
+
+// Cast light field
+uniform float cast_light_strength = 0.0;
+uniform float cast_light_range = 140.0;
+uniform int cast_light_2d = 0;
+uniform float receiver_plane = 1.0;
+
+// Output mode: 0=Normal, 1=DepthGuide
+uniform int render_depth_guide = 0;
+
+struct ParticleVertIn {
+    float4 pos      : POSITION;
+    float4 motion   : TEXCOORD0; // cx, cy, vx, vy
+    float4 identity : TEXCOORD1; // sx, sy, grain, plane
+    float4 state    : TEXCOORD2; // opacity, pulse, bank_or_tint, spin
+    float4 extra    : TEXCOORD3; // id, heat, sprite_idx, shape_var
+};
+
+struct ParticlePixel {
+    float4 pos      : POSITION;
+    float2 shape    : TEXCOORD0;
+    float2 scene_uv : TEXCOORD1;
+    float4 metrics  : TEXCOORD2; // plane, focus, grain, opacity
+    float4 state    : TEXCOORD3; // pulse, bank, heat, id
+    float4 extra    : TEXCOORD4; // sprite_idx, shape_var, radius, streak_ratio
+};
+
+struct SplashVertIn {
+    float4 pos        : POSITION;
+    float4 origin_age : TEXCOORD0;
+    float4 normal_vel : TEXCOORD1;
+    float4 meta       : TEXCOORD2;
+};
+
+struct SplashPixel {
+    float4 pos        : POSITION;
+    float2 local      : TEXCOORD0;
+    float2 scene_uv   : TEXCOORD1;
+    float4 origin_age : TEXCOORD2;
+    float4 normal_vel : TEXCOORD3;
+    float4 meta       : TEXCOORD4;
+};
+
+struct LightVertOut {
+    float4 pos    : POSITION;
+    float2 offset : TEXCOORD0;
+    float depth   : TEXCOORD1;
+    float energy  : TEXCOORD2;
+    float heat    : TEXCOORD3;
+};
+
+struct ScreenVert {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+float phash(float v)
+{
+    return frac(sin(v * 12.9898 + particle_seed * 0.137) * 43758.5453);
+}
+
+float3 dec_srgb(float3 c)
+{
+    return pow(max(c, 1e-6), float3(2.2, 2.2, 2.2));
+}
+
+float particle_radius_px(float grain, float plane, out float focus_out)
+{
+    float base_proj = 0.85 / max(plane, 0.45);
+    float proj = lerp(1.0, base_proj, saturate(particle_depth_scale));
+    float gs = lerp(1.0, 0.42 + 1.25 * grain * grain, particle_size_variation);
+    float grain_r = max(1.0, particle_size * gs * proj);
+    float defocus = particle_softness * 2.2 * abs(1.0 / max(plane, 0.45) - 1.0 / max(subject_plane_scale, 0.45));
+    float r = sqrt(grain_r * grain_r + defocus * defocus);
+    focus_out = saturate((grain_r * grain_r) / max(r * r, 1e-4));
+    return min(r, 96.0);
+}
+
+// Analytical 2D Heart SDF (Inigo Quilez, MIT)
+float sd_heart(float2 p)
+{
+    p.y = -p.y;
+    p.x = abs(p.x);
+    if (p.y + p.x > 1.0)
+        return sqrt(dot(p - float2(0.25, 0.75), p - float2(0.25, 0.75))) - 0.35355339;
+    float t = 0.5 * max(p.x + p.y, 0.0);
+    return sqrt(min(dot(p - float2(0.0, 1.0), p - float2(0.0, 1.0)),
+                    dot(p - float2(t, t), p - float2(t, t)))) * sign(p.x - p.y);
+}
+
+// Analytical 5-point Star SDF
+float sd_star5(float2 p, float r, float rf)
+{
+    const float2 k1 = float2(0.80901699, -0.58778525);
+    const float2 k2 = float2(-k1.x, k1.y);
+    p.x = abs(p.x);
+    p -= 2.0 * max(dot(k1, p), 0.0) * k1;
+    p -= 2.0 * max(dot(k2, p), 0.0) * k2;
+    p.x = abs(p.x);
+    p.y -= r;
+    float2 ba = rf * float2(-k1.y, k1.x) - float2(0.0, 1.0);
+    float h = clamp(dot(p, ba) / dot(ba, ba), 0.0, r);
+    return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
+}
+
+ParticlePixel VSParticle(ParticleVertIn v)
+{
+    ParticlePixel o;
+    float2 center = v.motion.xy;
+    float2 vel = v.motion.zw;
+    float grain = v.identity.z;
+    float plane = v.identity.w;
+    float op = v.state.x;
+    float pulse = v.state.y;
+    float bank = v.state.z;
+    float spin = v.state.w;
+
+    float focus = 1.0;
+    float rad = particle_radius_px(grain, plane, focus);
+    float pad = (particle_shape == 6 || particle_shape == 7 || particle_shape == 3) ? 1.85 : 1.45;
+    float2 local;
+    float streak_ratio = 0.0;
+
+    if (particle_shape == 4) {
+        // Velocity-aligned rain streak
+        float2 streak = vel * (rain_length / 600.0) * 0.48;
+        float slen = length(streak);
+        float2 axis = (slen > 0.01) ? (streak / slen) : float2(0.0, 1.0);
+        float2 side = float2(axis.y, -axis.x);
+        float2 off = float2(v.pos.x * rad * pad, v.pos.y * (slen + rad * pad));
+        local = center + side * off.x + axis * off.y;
+        o.shape = off / max(rad, 0.01);
+        streak_ratio = slen / max(rad, 0.01);
+    } else {
+        float2 c = v.pos.xy * rad * pad;
+        if (particle_shape == 2) {
+            c.x *= (0.45 + 0.55 * abs(bank));
+        }
+        float sn, cs;
+        sincos(spin, sn, cs);
+        float2 rot = float2(cs * c.x - sn * c.y, sn * c.x + cs * c.y);
+        local = center + rot;
+        o.shape = v.pos.xy * pad;
+    }
+
+    float4 world = mul(float4(local, 0.0, 1.0), particle_transform);
+    bool clip_out = (op <= 0.001) ||
+                    (center.x < particle_crop.x - 160.0 || center.x > particle_crop.z + 160.0 ||
+                     center.y < particle_crop.y - 160.0 || center.y > particle_crop.w + 160.0);
+    o.pos = clip_out ? float4(0.0, 0.0, 0.0, 1.0) : mul(world, ViewProj);
+    o.scene_uv = world.xy / max(canvas_size, float2(1.0, 1.0));
+    o.metrics = float4(plane, focus, grain, op);
+    o.state = float4(pulse, bank, v.extra.y, v.extra.x);
+    o.extra = float4(v.extra.z, v.extra.w, rad, streak_ratio);
+    return o;
+}
+
+float4 PSParticle(ParticlePixel v) : TARGET
+{
+    float plane = v.metrics.x;
+    float focus = v.metrics.y;
+    float grain = v.metrics.z;
+    float op = v.metrics.w * particle_opacity;
+    if (op <= 0.001)
+        return float4(0.0, 0.0, 0.0, 0.0);
+
+    bool behind = (plane > subject_plane_scale + 0.01);
+
+    // Subject occlusion for particles behind subject
+    float vis = 1.0;
+    if (has_subject != 0 && behind) {
+        float sc = coverage_tex.SampleLevel(linear_clamp, v.scene_uv, 0.0).r;
+        vis = saturate(1.0 - sc);
+        if (vis <= 0.005)
+            return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    float2 p = v.shape;
+    float r2 = dot(p, p);
+    float r = sqrt(r2);
+    float cov = 0.0;
+    float halo = 0.0;
+    float core_hot = 0.0;
+    float3 custom_rgb = float3(1.0, 1.0, 1.0);
+    bool is_custom = (particle_shape == 8);
+
+    if (particle_shape == 0) {
+        cov = exp2(-r2 * lerp(1.2, 2.1, focus));
+    } else if (particle_shape == 1) {
+        float ang = r2 > 1e-6 ? atan2(p.y, p.x) : 0.0;
+        float sides = lerp(5.0, 8.0, v.extra.y);
+        float poly = cos(ang * sides) * 0.14;
+        cov = (1.0 - smoothstep(0.68 + poly, 1.02 + poly, r)) * exp2(-r2 * 0.45);
+    } else if (particle_shape == 2) {
+        // Curved sakura petal
+        float2 q = p;
+        q.x += (v.extra.y - 0.5) * 0.35 * (q.y * q.y - 0.25);
+        float env = sqrt(saturate(1.0 - q.y * q.y * 0.92));
+        float hw = 0.62 * env * (1.0 - 0.22 * q.y);
+        float notch = 0.14 * exp2(-q.x * q.x * 26.0) * smoothstep(0.3, 0.9, q.y);
+        float sd = max(abs(q.x) - hw, abs(q.y + notch) - 0.92);
+        cov = 1.0 - smoothstep(-0.09, lerp(0.32, 0.08, focus), sd);
+    } else if (particle_shape == 3) {
+        cov = exp2(-r2 * 4.5) * 1.15 + exp2(-r2 * 1.4) * 0.25;
+        halo = exp2(-r2 * 0.72) * 0.42;
+    } else if (particle_shape == 4) {
+        float end = max(abs(p.y) - v.extra.w, 0.0);
+        float d2 = p.x * p.x + end * end;
+        cov = exp2(-2.1 * d2) * (1.0 - smoothstep(1.0, 1.45, sqrt(d2)));
+        halo = exp2(-8.0 * (p.x - 0.25) * (p.x - 0.25)) * cov * 0.45 * rain_shimmer;
+    } else if (particle_shape == 5) {
+        float ang = r2 > 1e-6 ? atan2(p.y, p.x) : 0.0;
+        float ripple = 0.84 + 0.16 * cos(ang * 6.0 + grain * 6.28318);
+        cov = saturate((exp2(-dot(p, p) * 2.0) * 0.85 + exp2(-dot(p - float2(0.3, -0.2), p - float2(0.3, -0.2)) * 4.2) * 0.45) * ripple);
+    } else if (particle_shape == 6) {
+        float sd = sd_heart(p * 0.88 + float2(0.0, 0.48));
+        float fth = lerp(0.32, 0.05, focus);
+        cov = 1.0 - smoothstep(-fth, fth, sd);
+        halo = exp2(-max(sd, 0.0) * 3.4) * 0.45;
+    } else if (particle_shape == 7) {
+        float sd = sd_star5(p * 0.92, 0.78, 0.44);
+        float fth = lerp(0.28, 0.045, focus);
+        cov = 1.0 - smoothstep(-fth, fth, sd);
+        halo = exp2(-max(sd, 0.0) * 3.8) * 0.52;
+    } else if (particle_shape == 8) {
+        // 4x4 sprite atlas
+        float idx = floor(clamp(v.extra.x, 0.0, 15.0));
+        float col = fmod(idx, 4.0);
+        float row = floor(idx / 4.0);
+        float2 tuv = saturate(p * 0.5 + 0.5);
+        float2 atlas_uv = (float2(col, row) + tuv * 0.96 + 0.02) * 0.25;
+        float4 sp = sprite_atlas_tex.SampleLevel(linear_clamp, atlas_uv, 0.0);
+        cov = sp.a;
+        if (symbol_style == 0)
+            custom_rgb = sp.rgb / max(sp.a, 1e-4);
+        else
+            halo = exp2(-r2 * 1.1) * cov * 0.35;
+    } else if (particle_shape == 9) {
+        // 4 procedural fractured cinder silhouettes
+        float v1 = v.extra.y;
+        float2 q = p;
+        q.x += sin(q.y * 4.5 + v1 * 9.0) * 0.14;
+        float cut = max(abs(q.x) - lerp(0.32, 0.62, v1), abs(q.y) - 0.85);
+        float bite = -dot(q, float2(0.7, 0.7)) - lerp(0.35, 0.6, frac(v1 * 5.7));
+        float sd = max(cut, bite);
+        cov = 1.0 - smoothstep(-0.08, lerp(0.28, 0.07, focus), sd);
+        core_hot = exp2(-dot(q, q) * 4.2) * v.state.z;
+    } else if (particle_shape == 10) {
+        // Bokeh aperture disc with bright rim
+        float disc = 1.0 - smoothstep(0.72, 1.05, r);
+        float rim = exp2(-pow((r - 0.76) / 0.16, 2.0)) * 0.45;
+        cov = disc * (0.62 + rim);
+        halo = exp2(-r2 * 1.2) * 0.22;
+    }
+
+    if (cov <= 0.002 && halo <= 0.002)
+        return float4(0.0, 0.0, 0.0, 0.0);
+
+    // Depth Guide diagnostic overlay (#FF6B14 Front / #4ED6A7 At Plane / #A03CFF Behind)
+    if (render_depth_guide != 0) {
+        float rel = plane - subject_plane_scale;
+        float3 col_front = float3(1.0, 0.42, 0.08);
+        float3 col_plane = float3(0.31, 0.84, 0.65);
+        float3 col_behind = float3(0.63, 0.24, 1.0);
+        float3 zcol = lerp(col_plane, rel < 0.0 ? col_front : col_behind, smoothstep(0.015, 0.05, abs(rel)));
+        float a = saturate(cov * op * vis);
+        return float4(zcol * a, a);
+    }
+
+    float pulse = v.state.x;
+    float heat = v.state.z;
+    float3 base_col = is_custom && symbol_style == 0 ? dec_srgb(custom_rgb) * dec_srgb(particle_color) : dec_srgb(particle_color);
+    if (particle_cool_to_ash != 0) {
+        base_col = lerp(dec_srgb(particle_end_color), base_col, heat * heat);
+    }
+    if (particle_shape == 4 && rain_sheen > 0.01) {
+        float3 nb = scene_tex.SampleLevel(linear_clamp, v.scene_uv, 0.0).rgb;
+        base_col = lerp(base_col, 0.15 + nb * 0.85, rain_sheen * 0.55);
+    }
+
+    float light_gain = 1.0;
+    if (light_active != 0 && light_response > 0.01) {
+        float d = length(v.scene_uv - light_pos);
+        float l_env = 1.0 - smoothstep(0.0, max(light_size * 1.4, 0.2), d);
+        light_gain = 1.0 + light_energy * light_response * l_env;
+        base_col = lerp(base_col, base_col * light_color, saturate(l_env * light_response * 0.5));
+    }
+
+    float beat = 1.0 + max(audio_boost - 1.0, 0.0) * audio_pulse;
+    float emit_w = particle_emission * beat * pulse * (particle_cool_glow != 0 ? (heat * heat) : 1.0);
+    float3 body_rgb = base_col * light_gain * (particle_body * cov);
+    float3 emit_rgb = base_col * ((cov * 0.45 + halo + core_hot * 3.0) * emit_w);
+    float a = saturate((cov * max(particle_body, 0.25) + halo * emit_w * 0.5) * op * vis);
+    return float4((body_rgb + emit_rgb) * op * vis, a);
+}
+
+// -------------------------------------------------------------------------
+// Rain Subject Splashes (3-droplet gravity spray)
+// -------------------------------------------------------------------------
+SplashPixel VSSplash(SplashVertIn v)
+{
+    SplashPixel o;
+    float age = v.origin_age.z;
+    float str = v.origin_age.w;
+    float sz = max(v.meta.z, 1.0);
+    float reach = 4.0 + (160.0 * sqrt(sz / 3.5) + 45.0) * (age + 0.005);
+    float2 local = v.origin_age.xy + v.pos.xy * reach;
+    float4 world = mul(float4(local, 0.0, 1.0), particle_transform);
+    o.pos = (str > 0.001 && age < 0.32) ? mul(world, ViewProj) : float4(0.0, 0.0, 0.0, 1.0);
+    o.local = local;
+    o.scene_uv = world.xy / max(canvas_size, float2(1.0, 1.0));
+    o.origin_age = v.origin_age;
+    o.normal_vel = v.normal_vel;
+    o.meta = v.meta;
+    return o;
+}
+
+float4 PSSplash(SplashPixel v) : TARGET
+{
+    float age = v.origin_age.z;
+    float str = v.origin_age.w;
+    if (str <= 0.001 || age >= 0.32)
+        return float4(0.0, 0.0, 0.0, 0.0);
+    float2 n = length(v.normal_vel.xy) > 0.001 ? normalize(v.normal_vel.xy) : float2(0.0, -1.0);
+    float2 t = float2(-n.y, n.x);
+    float sz = max(v.meta.z, 1.0);
+    float spray = 0.0;
+    [unroll]
+    for (int f = 0; f < 3; ++f) {
+        float rnd = phash(v.meta.x * 3.0 + (float)f + 19.0);
+        float spread = ((float)f - 1.0) * 0.85 + (rnd - 0.5) * 0.5;
+        float speed = 42.0 + 48.0 * rnd;
+        float2 vel = (n + t * spread) * speed;
+        float2 pos = v.origin_age.xy + vel * age + float2(0.0, 220.0 * age * age);
+        float r = max(1.0, sz * (0.28 + 0.32 * rnd));
+        float d = length(v.local - pos) / r;
+        float life_f = saturate(1.0 - age / (0.18 + 0.14 * rnd));
+        spray += exp2(-2.6 * d * d) * life_f;
+    }
+    float3 col = dec_srgb(particle_color) * (light_active != 0 ? (0.8 + light_energy * 0.6) : 1.0);
+    float a = saturate(spray * str * particle_opacity);
+    return float4(col * a, a);
+}
+
+// -------------------------------------------------------------------------
+// 3D Particle Cast-Light Field (rendered additive into top/bottom halves)
+// -------------------------------------------------------------------------
+LightVertOut VSParticleLight(ParticleVertIn v)
+{
+    LightVertOut o;
+    float plane = v.identity.w;
+    float op = v.state.x;
+    float pulse = v.state.y;
+    float gap = receiver_plane - plane;
+    float depth = (cast_light_2d != 0) ? 0.14 : clamp(abs(gap) * 0.95, 0.0, 0.65);
+    float dw = (cast_light_2d != 0) ? 1.0 : (smoothstep(-0.12, 0.04, gap) / (1.0 + gap * gap * 12.0));
+    float beat = 1.0 + max(audio_boost - 1.0, 0.0) * audio_pulse;
+    float energy = cast_light_strength * particle_emission * beat * particle_opacity * op * pulse * dw;
+    float4 center = mul(float4(v.motion.xy, 0.0, 1.0), particle_transform);
+    float4 world = center + float4(v.pos.xy * cast_light_range, 0.0, 0.0);
+    o.pos = (energy > 0.005) ? mul(world, ViewProj) : float4(0.0, 0.0, 0.0, 1.0);
+    o.offset = v.pos.xy;
+    o.depth = depth;
+    o.energy = energy;
+    o.heat = v.extra.y;
+    return o;
+}
+
+float4 PSParticleLight(LightVertOut v) : TARGET
+{
+    float d2 = dot(v.offset, v.offset) + v.depth * v.depth;
+    float edge = saturate(1.0 - d2);
+    float fall = edge * edge / (1.0 + d2 * 18.0);
+    float3 col = dec_srgb(particle_color);
+    if (particle_cool_to_ash != 0)
+        col = lerp(col * 0.3, col, v.heat);
+    return float4(col * v.energy * fall, 0.0);
+}
+
+// -------------------------------------------------------------------------
+// 80x45 Subject Coverage Downsample (for CPU silhouette bounce/push/splash)
+// -------------------------------------------------------------------------
+ScreenVert VSScreen(ScreenVert v)
+{
+    ScreenVert o;
+    o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+    o.uv = v.uv;
+    return o;
+}
+
+float4 PSSubjectGrid(ScreenVert v) : TARGET
+{
+    float c = coverage_tex.SampleLevel(linear_clamp, v.uv, 0.0).r;
+    return float4(c, c, c, 1.0);
+}
+
+technique Particles     { pass { vertex_shader = VSParticle(v);      pixel_shader = PSParticle(v); } }
+technique RainSplashes  { pass { vertex_shader = VSSplash(v);        pixel_shader = PSSplash(v); } }
+technique ParticleLight { pass { vertex_shader = VSParticleLight(v); pixel_shader = PSParticleLight(v); } }
+technique SubjectGrid   { pass { vertex_shader = VSScreen(v);        pixel_shader = PSSubjectGrid(v); } }

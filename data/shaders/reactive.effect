@@ -1,0 +1,184 @@
+// OBS Plexus Glow (v1.0.0) — Reactive Spatial Ambilight, Auto-Exposure & Color Match
+// Self-contained HLSL .effect (no #include).
+
+uniform float4x4 ViewProj;
+uniform texture2d source_tex;
+uniform texture2d prev_tex;
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+
+uniform int source_is_srgb = 1;
+uniform int has_history = 0;
+uniform float attack_alpha = 0.25;
+uniform float release_alpha = 0.08;
+uniform float exposure_up_alpha = 0.08;
+uniform float exposure_down_alpha = 0.04;
+uniform float max_darken = 1.0;
+uniform float max_brighten = 0.6;
+uniform float ref_alpha = 0.15;
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v)
+{
+    VertData o;
+    o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+    o.uv = v.uv;
+    return o;
+}
+
+float srgb_dec_ch(float c)
+{
+    float x = max(c, 0.0);
+    return x <= 0.04045 ? (x / 12.92) : pow(max((x + 0.055) / 1.055, 1e-6), 2.4);
+}
+
+float3 decode_rgb(float3 c)
+{
+    if (source_is_srgb != 0)
+        return float3(srgb_dec_ch(c.r), srgb_dec_ch(c.g), srgb_dec_ch(c.b));
+    return max(c, 0.0);
+}
+
+float luma709(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// -------------------------------------------------------------------------
+// SpatialAnalyze: 16x9 linear chromaticity & energy field with asymmetric smoothing
+// -------------------------------------------------------------------------
+float4 PSSpatialAnalyze(VertData v) : TARGET
+{
+    float2 cell = float2(1.0 / 16.0, 1.0 / 9.0);
+    float2 base_uv = v.uv - 0.5 * cell;
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float cov = 0.0;
+    [unroll]
+    for (int y = 0; y < 3; ++y) {
+        [unroll]
+        for (int x = 0; x < 3; ++x) {
+            float2 suv = clamp(base_uv + float2((float)x + 0.5, (float)y + 0.5) * (cell / 3.0), 0.0, 1.0);
+            float4 px = source_tex.SampleLevel(linear_clamp, suv, 0.0);
+            float3 lin = decode_rgb(px.rgb / max(px.a, 1e-4));
+            float peak = max(lin.r, max(lin.g, lin.b));
+            float w = px.a * (0.35 + 0.65 * peak);
+            sum += lin * w;
+            cov += w;
+        }
+    }
+    float3 col = (cov > 1e-5) ? (sum / cov) : float3(0.0, 0.0, 0.0);
+    float conf = saturate(cov / 9.0 * 1.45);
+    float4 cur = float4(col * conf, conf);
+    if (has_history == 0)
+        return cur;
+    float4 prev = prev_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+    float diff = luma709(cur.rgb) - luma709(prev.rgb);
+    float a = (diff >= 0.0) ? attack_alpha : release_alpha;
+    return lerp(prev, cur, a);
+}
+
+// -------------------------------------------------------------------------
+// GlobalStatsAnalyze: 4x1 stats texture
+//   (0,0) = ambient avg rgb + conf
+//   (1,0) = highlight rgb + energy
+//   (2,0) = auto-exposure EV offset in .r
+//   (3,0) = brightest light centroid (cx, cy, angle_rad, conf)
+// -------------------------------------------------------------------------
+float4 PSGlobalStatsAnalyze(VertData v) : TARGET
+{
+    int slot = (int)floor(v.uv.x * 4.0);
+    float3 amb_sum = float3(0.0, 0.0, 0.0);
+    float3 hi_sum = float3(0.0, 0.0, 0.0);
+    float amb_w = 0.0;
+    float hi_w = 0.0;
+    float log_sum = 0.0;
+    float luma_w = 0.0;
+    float2 cen_sum = float2(0.0, 0.0);
+    float cen_w = 0.0;
+
+    [unroll]
+    for (int y = 0; y < 6; ++y) {
+        [unroll]
+        for (int x = 0; x < 8; ++x) {
+            float2 suv = float2(((float)x + 0.5) / 8.0, ((float)y + 0.5) / 6.0);
+            float4 px = source_tex.SampleLevel(linear_clamp, suv, 0.0);
+            float3 lin = decode_rgb(px.rgb / max(px.a, 1e-4));
+            float l = luma709(lin);
+            float pk = max(l, 0.5 * max(lin.r, max(lin.g, lin.b)));
+            float w = px.a;
+            amb_sum += lin * w;
+            amb_w += w;
+            float hw = w * max(pk - 0.25, 0.0) * pk;
+            hi_sum += lin * hw;
+            hi_w += hw;
+            float cw = w * (1.0 - 0.4 * dot(suv - 0.5, suv - 0.5));
+            log_sum += log2(max(l, 0.01)) * cw;
+            luma_w += cw;
+            float bw = w * pk * pk;
+            cen_sum += suv * bw;
+            cen_w += bw;
+        }
+    }
+
+    float4 cur = float4(0.0, 0.0, 0.0, 0.0);
+    if (slot == 0) {
+        float3 avg = (amb_w > 1e-4) ? (amb_sum / amb_w) : float3(0.0, 0.0, 0.0);
+        cur = float4(avg, saturate(amb_w / 48.0));
+    } else if (slot == 1) {
+        float3 hi = (hi_w > 1e-4) ? (hi_sum / hi_w) : float3(0.0, 0.0, 0.0);
+        cur = float4(hi, saturate(hi_w * 0.25));
+    } else if (slot == 2) {
+        float target = (luma_w > 1e-4)
+            ? clamp(0.5 * (log_sum / luma_w - log2(0.18)), -max_darken, max_brighten)
+            : 0.0;
+        cur = float4(target, target, luma_w, 1.0);
+    } else {
+        float2 c = (cen_w > 1e-4) ? (cen_sum / cen_w) : float2(0.5, 0.25);
+        float2 dir = c - float2(0.5, 0.5);
+        // 0 deg = straight up (-Y), clockwise positive
+        float ang = atan2(dir.x, -dir.y);
+        cur = float4(c.x, c.y, ang, saturate(cen_w / 12.0));
+    }
+
+    if (has_history == 0)
+        return cur;
+    float4 prev = prev_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+    if (slot == 2) {
+        float a = (cur.r > prev.r) ? exposure_up_alpha : exposure_down_alpha;
+        return lerp(prev, cur, a);
+    }
+    return lerp(prev, cur, attack_alpha);
+}
+
+// -------------------------------------------------------------------------
+// ColorRefAnalyze: 1x1 center-weighted average straight display color
+// -------------------------------------------------------------------------
+float4 PSColorRefAnalyze(VertData v) : TARGET
+{
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float wsum = 0.0;
+    [unroll]
+    for (int y = 0; y < 4; ++y) {
+        [unroll]
+        for (int x = 0; x < 4; ++x) {
+            float2 suv = float2(((float)x + 0.5) / 4.0, ((float)y + 0.5) / 4.0);
+            float4 px = source_tex.SampleLevel(linear_clamp, suv, 0.0);
+            float w = px.a * (1.1 - 0.5 * dot(suv - 0.5, suv - 0.5));
+            sum += px.rgb * w;
+            wsum += w;
+        }
+    }
+    float4 cur = (wsum > 1e-4) ? float4(sum / wsum, saturate(wsum / 10.0)) : float4(0.0, 0.0, 0.0, 0.0);
+    if (has_history == 0)
+        return cur;
+    float4 prev = prev_tex.SampleLevel(linear_clamp, float2(0.5, 0.5), 0.0);
+    return lerp(prev, cur, ref_alpha);
+}
+
+technique SpatialAnalyze     { pass { vertex_shader = VSDefault(v); pixel_shader = PSSpatialAnalyze(v); } }
+technique GlobalStatsAnalyze { pass { vertex_shader = VSDefault(v); pixel_shader = PSGlobalStatsAnalyze(v); } }
+technique ColorRefAnalyze    { pass { vertex_shader = VSDefault(v); pixel_shader = PSColorRefAnalyze(v); } }

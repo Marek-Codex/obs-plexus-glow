@@ -1,0 +1,133 @@
+// OBS Plexus Glow (v1.0.0) — GPU Procedural Foliage Canopy Shader
+// Animates wind gusts and stem-pivoted leaf flutter directly in the vertex shader,
+// unions 4 depth layers with GS_BLEND_OP_MAX, then packs sharp/medium/soft transmission
+// into RGB of a single 512x512 texture. Self-contained (no #include).
+
+uniform float4x4 ViewProj;
+uniform float canopy_clock = 0.0;
+uniform float canopy_scale = 1.0;
+uniform float canopy_angle = 0.0;
+uniform float canopy_sway = 0.3;
+uniform float canopy_flutter = 0.3;
+uniform float canopy_depth = 0.65;
+uniform float canopy_softness = 0.4;
+uniform float4 canopy_window = {0.0, 0.0, 1.0, 1.0};
+
+uniform texture2d canopy_raw_tex;
+uniform texture2d canopy_mip_in;
+uniform texture2d canopy_mip_mid;
+uniform texture2d canopy_mip_soft;
+uniform float2 mip_texel = {0.002, 0.002};
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+
+struct CanopyVertIn {
+    float4 pos    : POSITION;
+    float4 shape  : TEXCOORD0; // local ellipse uv.xy, depth layer 0..3, leaf flag
+    float4 motion : TEXCOORD1; // stem pivot.xy, flutter phase, 0
+};
+
+struct CanopyVertOut {
+    float4 pos   : POSITION;
+    float4 shape : TEXCOORD0;
+};
+
+struct ScreenVert {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+float2 canopy_bend(float2 p, float layer)
+{
+    float rest = -p.x * 1.9 - p.y * 0.8 + layer * 0.45;
+    float t = canopy_clock;
+    float gust = 0.65 + 0.35 * sin(t * 0.27 + rest * 0.6);
+    float2 sway = float2(sin(t * 0.72 + rest) - sin(rest),
+                         0.45 * (sin(t * 0.53 + rest * 0.8) - sin(rest * 0.8)));
+    float reach = smoothstep(-0.55, 0.9, p.x);
+    return sway * canopy_sway * gust * 0.015 * reach * (1.0 + 0.22 * layer * canopy_depth);
+}
+
+CanopyVertOut VSCanopyGeom(CanopyVertIn v)
+{
+    CanopyVertOut o;
+    float2 p = v.pos.xy;
+    if (v.shape.w > 0.5) {
+        float phase = v.motion.z;
+        float t = canopy_clock * (2.1 + 0.35 * sin(phase));
+        float a = (sin(t + phase) - sin(phase)) * canopy_flutter * 0.24;
+        float sn, cs;
+        sincos(a, sn, cs);
+        float2 d = p - v.motion.xy;
+        d = float2(cs * d.x - sn * d.y, sn * d.x + cs * d.y);
+        p = v.motion.xy + d + canopy_bend(v.motion.xy, v.shape.z);
+    } else {
+        p += canopy_bend(p, v.shape.z);
+    }
+    float sn, cs;
+    sincos(canopy_angle, sn, cs);
+    p = (p - 0.5) * canopy_scale;
+    p = float2(cs * p.x - sn * p.y, sn * p.x + cs * p.y) + 0.5;
+    p = (p - canopy_window.xy) / max(canopy_window.zw, float2(1e-4, 1e-4));
+    o.pos = mul(float4(p, 0.0, 1.0), ViewProj);
+    o.shape = v.shape;
+    return o;
+}
+
+float4 PSCanopyGeom(CanopyVertOut v) : TARGET
+{
+    float cov = 1.0;
+    if (v.shape.w > 0.5) {
+        float2 p = v.shape.xy;
+        p.y /= max(0.64, 0.82 + 0.18 * p.x);
+        float d = 1.0 - dot(p, p);
+        cov = saturate(d / max(fwidth(d), 0.001) + 0.5);
+    }
+    float lyr = v.shape.z;
+    return cov * float4(
+        lyr < 0.5 ? 1.0 : 0.0,
+        (lyr >= 0.5 && lyr < 1.5) ? 1.0 : 0.0,
+        (lyr >= 1.5 && lyr < 2.5) ? 1.0 : 0.0,
+        lyr >= 2.5 ? 1.0 : 0.0
+    );
+}
+
+ScreenVert VSScreen(ScreenVert v)
+{
+    ScreenVert o;
+    o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+    o.uv = v.uv;
+    return o;
+}
+
+float4 PSCanopyDown(ScreenVert v) : TARGET
+{
+    float2 d = mip_texel;
+    float4 s = canopy_mip_in.SampleLevel(linear_clamp, v.uv + float2(-d.x, -d.y), 0.0);
+    s += canopy_mip_in.SampleLevel(linear_clamp, v.uv + float2( d.x, -d.y), 0.0);
+    s += canopy_mip_in.SampleLevel(linear_clamp, v.uv + float2(-d.x,  d.y), 0.0);
+    s += canopy_mip_in.SampleLevel(linear_clamp, v.uv + float2( d.x,  d.y), 0.0);
+    return s * 0.25;
+}
+
+float transmit(float4 occ)
+{
+    float4 t = 1.0 - saturate(occ);
+    return t.r * t.g * t.b * t.a;
+}
+
+float4 PSCanopyResolve(ScreenVert v) : TARGET
+{
+    float4 raw = canopy_raw_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+    float4 mid = canopy_mip_mid.SampleLevel(linear_clamp, v.uv, 0.0);
+    float4 soft = canopy_mip_soft.SampleLevel(linear_clamp, v.uv, 0.0);
+
+    float t_sharp = lerp(transmit(raw), transmit(mid), canopy_softness * 0.45);
+    float t_med = transmit(mid);
+    float t_broad = transmit(soft);
+    return float4(t_sharp, t_med, t_broad, 1.0);
+}
+
+technique CanopyGeometry { pass { vertex_shader = VSCanopyGeom(v); pixel_shader = PSCanopyGeom(v); } }
+technique CanopyDown     { pass { vertex_shader = VSScreen(v);     pixel_shader = PSCanopyDown(v); } }
+technique CanopyResolve  { pass { vertex_shader = VSScreen(v);     pixel_shader = PSCanopyResolve(v); } }

@@ -1,0 +1,13 @@
+[package]
+name = "obs-glow-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "obs_glow_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+glow-core = { path = "../glow-core" }
