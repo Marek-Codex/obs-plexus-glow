@@ -1,7 +1,7 @@
-// OBS Plexus Glow (v1.0.0) — Main Compositor Shader
+// OBS Plexus Glow — Main Compositor Shader
 // Self-contained HLSL .effect (no #include, <= 8 textures per technique).
 // HDR/SDR linear-safe pipeline with OKLab/Rec.709 color math, 5-style Rim Light,
-// 7 Light/Gobo modes (Spotlight, Wash, Directional, Canopy, Blinds, Cyber Grid, Caustics),
+// 8 Light/Gobo modes (Spotlight, Wash, Directional, Canopy, Blinds, Cyber Grid, Caustics, Custom Gobo),
 // 3D Drop Shadow, Particle Cast-Light, Spatial Ambilight, Dual-Kawase Screen Effects,
 // Volumetric God Rays, Rational Tone Stage, and Protected Exclusion Spill.
 
@@ -24,6 +24,8 @@ uniform texture2d rays_tex;
 uniform texture2d atmo_tex;
 uniform texture2d protected_tex;
 uniform texture2d aux_policy_tex;
+uniform texture2d fog_density_tex;
+uniform texture2d fog_light_tex;
 
 sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
 
@@ -84,6 +86,8 @@ uniform float3 rim_color = {0.235, 0.627, 1.0};
 uniform float rim_source_color = 0.0;
 uniform float rim_source_sat = 1.5;
 uniform int rim_blend_mode = 1; // 0=Normal, 1=Screen, 2=Add, 3=SoftLight, 4=Overlay, 5=ColorDodge
+uniform int has_rim_form = 0;
+uniform float2 rim_form_step = {0.004, 0.007};
 uniform float2 rim_axis_single = {0.0, -0.5};
 uniform float2 rim_axis_left = {-0.5, 0.0};
 uniform float2 rim_axis_right = {0.5, 0.0};
@@ -137,6 +141,7 @@ uniform int has_shadow_field = 0;
 uniform float shadow_source_color = 0.0;
 
 // Particle Cast-Light
+uniform float fog_amount = 0.0;
 uniform int has_particle_light = 0;
 uniform float2 particle_light_texel = {0.005, 0.005};
 
@@ -182,6 +187,12 @@ float3 decode_in(float3 c)
     if (input_is_srgb != 0)
         return float3(srgb_dec_ch(c.r), srgb_dec_ch(c.g), srgb_dec_ch(c.b));
     return max(c, 0.0);
+}
+
+// UI colors and image files are always sRGB, even when the canvas itself is linear HDR.
+float3 decode_srgb(float3 c)
+{
+    return float3(srgb_dec_ch(c.r), srgb_dec_ch(c.g), srgb_dec_ch(c.b));
 }
 
 float3 encode_out(float3 c)
@@ -251,6 +262,13 @@ float3 apply_blend_mode(float3 base_enc, float3 top_enc, int mode)
         return saturate(b / max(1.0 - t, 1e-4));
     }
     return t; // Normal
+}
+
+// Blend in display space, carrying any >1.0 highlight energy of the base through untouched.
+float3 blend_lin(float3 base_lin, float3 top_lin, int mode)
+{
+    float3 blended = dec_blend(apply_blend_mode(enc_blend(base_lin), enc_blend(top_lin), mode));
+    return blended + max(base_lin - 1.0, 0.0);
 }
 
 // -------------------------------------------------------------------------
@@ -354,6 +372,22 @@ float spot_distance(float2 uv, float plane)
     return perp * ref_d / max(along, 1e-4);
 }
 
+// Spotlight pool: hot centre, wide penumbra that grows with Softness, and a breath of spill beyond it
+float3 spot_pool(float dist)
+{
+    float r = max(0.02, light_size);
+    float soft = saturate(light_softness);
+    float d = dist / r;
+    float t = saturate((d - (1.0 - 0.75 * soft)) / max(soft, 0.02));
+    float beam = 1.0 - t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    beam *= lerp(1.0, 0.74 + 0.34 * exp2(-2.4 * d * d), soft);
+    beam += 0.07 * soft * exp2(-0.9 * d * d) * (1.0 - beam);
+    // Warm/cool chromatic fringe: crisp on a hard edge, barely there on a soft one
+    float ed = (dist - r) / max(0.005, r * soft * 0.25);
+    float warm = exp2(-2.0 * pow(abs(ed + 0.2) / 1.3, 2.0));
+    return light_color * beam + light_edge_color * (warm * 0.28 * (1.0 - 0.75 * soft));
+}
+
 float spot_falloff(float2 uv, float plane)
 {
     if (light_falloff <= 0.001)
@@ -368,8 +402,20 @@ float spot_falloff(float2 uv, float plane)
 float2 dir_coords(float2 uv, float plane)
 {
     float2 metric = float2(canvas_size.x / max(canvas_size.y, 1.0), 1.0);
-    float2 p = (uv - light_pos) * metric - light_travel * (1.0 - plane) * 0.8;
+    // A ray crossing the Subject plane lands further along light_travel on the background.
+    float2 p = (uv - light_pos) * metric + light_travel * (1.0 - plane) * 0.8;
     return float2(dot(p, float2(light_travel.y, -light_travel.x)), dot(p, light_travel));
+}
+
+// Wash gradient: full one radius upstream of the light, gone two radii downstream.
+float wash_falloff(float2 uv)
+{
+    float2 metric = float2(canvas_size.x / max(canvas_size.y, 1.0), 1.0);
+    float size = max(light_size, 0.02);
+    float d = length((uv - light_pos) * metric + light_travel * size);
+    float fall = saturate(1.0 - d / (size * 3.0));
+    fall = fall * fall * (3.0 - 2.0 * fall);
+    return lerp(fall, 0.5 + 0.5 * fall, saturate(light_coverage_full));
 }
 
 float eval_gobo_blinds(float2 p)
@@ -404,6 +450,9 @@ float eval_gobo_caustics(float2 p)
 {
     float2 uv = p * 3.8 * gobo_scale;
     float t = caustic_time;
+    // Swells bend the net, so its lines curve, pinch and spread instead of forming straight-edged cells
+    uv += 0.24 * sin(uv.yx * 1.9 + float2(t * 0.55, -t * 0.47));
+    uv += 0.11 * sin(uv.yx * 4.7 + float2(-t * 0.83, t * 0.71) + 1.7);
     float min_d1 = 10.0;
     float min_d2 = 10.0;
     float2 cell = floor(uv);
@@ -424,8 +473,11 @@ float eval_gobo_caustics(float2 p)
             }
         }
     }
-    float ridge = saturate(1.0 - (min_d2 - min_d1) * 3.2);
-    return pow(ridge, 1.8) * 1.15;
+    float gap = min_d2 - min_d1;
+    float focus = 0.5 + 0.5 * sin(uv.x * 1.3 + t * 0.4) * sin(uv.y * 1.7 - t * 0.3); // where the swell focuses light
+    float web = exp2(-gap * lerp(6.0, 13.0, focus));
+    float hot = exp2(-gap * gap * 260.0) * focus;
+    return web * 0.85 + hot * 0.55;
 }
 
 float4 sample_custom_gobo(float2 dc)
@@ -449,39 +501,37 @@ float4 sample_custom_gobo(float2 dc)
     return float4(rgb, saturate(mask * in_b));
 }
 
-float eval_rim_vis(float2 uv, float2 axis_dir)
+// The blurred silhouette (shadow_field_tex.b) acts as a rounded body: its slope says which way the
+// surface faces, its value how far in from the edge we are. Light catches what faces it, so the rim
+// is thick on the lit side, tapers around the form, and spills softly inward.
+//   returns xy = outward direction, z = depth from the edge (0..1), w = how much of an edge this is
+float4 eval_rim_form(float2 uv)
 {
-    bool paired = (rim_style == 1 || rim_style == 3);
-    if (rim_style == 4) {
-        // 360 Halo / Subsurface Wrap: 8-direction radial contour sampling
-        float acc = 0.0;
-        float r = max(0.008, 0.036 * rim_size);
-        float aspect = canvas_size.x / max(canvas_size.y, 1.0);
-        float2 rad = float2(r / aspect, r);
-        [unroll]
-        for (int k = 0; k < 8; ++k) {
-            float a = (float)k * 0.785398163;
-            float2 off = float2(cos(a), sin(a)) * rad;
-            acc += (1.0 - coverage_tex.SampleLevel(linear_clamp, uv + off, 0.0).g);
-        }
-        return saturate((acc / 8.0) * 1.85);
-    }
-    if (rim_style == 2 || rim_style == 3) {
-        float dist = paired ? 0.03 : 0.045;
-        return 1.0 - coverage_tex.SampleLevel(linear_clamp, uv + axis_dir * dist, 0.0).g;
-    }
-    // Soft raymarch along rim axis (10 taps, early exit on opaque)
-    float trans = 1.0;
-    int taps = paired ? 6 : 10;
-    [loop]
-    for (int i = taps - 1; i >= 0; --i) {
-        float d = 0.006 + (0.044 * (float)i) / max((float)taps, 1.0);
-        float c = coverage_tex.SampleLevel(linear_clamp, uv + axis_dir * d, 0.0).g;
-        trans *= 1.0 - c / max((float)(taps - i), 1.0);
-        if (trans <= 0.001)
-            return 0.0;
-    }
-    return saturate(trans);
+    float2 e = rim_form_step;
+    float b = shadow_field_tex.SampleLevel(linear_clamp, uv, 0.0).b;
+    float2 g = float2(shadow_field_tex.SampleLevel(linear_clamp, uv + float2(e.x, 0.0), 0.0).b -
+                      shadow_field_tex.SampleLevel(linear_clamp, uv - float2(e.x, 0.0), 0.0).b,
+                      shadow_field_tex.SampleLevel(linear_clamp, uv + float2(0.0, e.y), 0.0).b -
+                      shadow_field_tex.SampleLevel(linear_clamp, uv - float2(0.0, e.y), 0.0).b);
+    float m = length(g);
+    return float4(-g / max(m, 1e-4), saturate((b - 0.5) * 2.0), saturate(m * 9.0));
+}
+
+float eval_rim_vis(float4 form, float2 axis_dir)
+{
+    float2 to_light = axis_dir * float2(canvas_size.x / max(canvas_size.y, 1.0), 1.0);
+    to_light /= max(length(to_light), 1e-4);
+    float facing = dot(form.xy, to_light);
+    bool sharp = (rim_style == 2 || rim_style == 3);
+    float lit = (rim_style == 4) ? (0.66 + 0.34 * facing)
+              : (sharp ? smoothstep(0.10, 0.75, facing) : smoothstep(-0.25, 0.95, facing));
+    float width = lerp(0.14, 1.0, saturate(rim_size)) * lit;
+    float core = sharp
+        ? 1.0 - smoothstep(width * 0.55, width * 0.75 + 0.02, form.z)
+        : 1.0 - smoothstep(width * 0.10, width + 0.02, form.z);
+    core *= smoothstep(0.0, 0.2, lit);
+    float spill = (sharp ? 0.10 : 0.28) * lit * lit * exp2(-2.6 * form.z);
+    return saturate(core * lerp(0.55, 1.0, lit) + spill) * form.w;
 }
 
 // -------------------------------------------------------------------------
@@ -491,7 +541,7 @@ float eval_rim_vis(float2 uv, float2 axis_dir)
 //   3: reactive_spatial_tex
 //   4: reactive_stats_tex
 //   5: color_ref_tex
-//   6: shadow_field_tex
+//   6: shadow_field_tex (R = drop shadow, GB = Subject form for the rim light)
 //   7: canopy_tex
 //   8: particle_light_tex
 // -------------------------------------------------------------------------
@@ -536,15 +586,18 @@ float4 PSPrepareAndLight(VertData v) : TARGET
 
     // 5-Style Rim Light on Subject
     [branch]
-    if (rim_enabled != 0 && rim_opacity > 0.001 && rim_size > 0.001 && subj_cov > 0.001) {
+    if (rim_enabled != 0 && has_rim_form != 0 && rim_opacity > 0.001 && rim_size > 0.001 && subj_cov > 0.001) {
         float vis = 0.0;
+        float4 form = eval_rim_form(v.uv);
         if (rim_style == 1 || rim_style == 3) {
-            vis = saturate(eval_rim_vis(v.uv, rim_axis_left) + eval_rim_vis(v.uv, rim_axis_right));
+            vis = saturate(eval_rim_vis(form, rim_axis_left) + eval_rim_vis(form, rim_axis_right));
         } else {
-            vis = eval_rim_vis(v.uv, rim_axis_single);
+            vis = eval_rim_vis(form, rim_axis_single);
         }
+        // Surface detail (hair, folds) catches light unevenly instead of taking flat paint
+        vis = saturate(vis * lerp(0.72, 1.12, saturate(sqrt(max(luma709(src_lin), 0.0)) * 1.6)));
         if (vis > 0.001) {
-            float3 r_col = decode_in(rim_color);
+            float3 r_col = decode_srgb(rim_color);
             if (rim_source_color > 0.001 && has_reactive != 0) {
                 float rl = luma709(r_light.rgb);
                 float3 sat_rc = max(lerp(float3(rl, rl, rl), r_light.rgb, rim_source_sat), 0.0);
@@ -568,43 +621,41 @@ float4 PSPrepareAndLight(VertData v) : TARGET
 
     float3 lin = lerp(bg_lin, subj_lin, subj_cov);
 
+    // Drop Shadow occlusion (works with or without a Scene Light)
+    float2 aspect_m = float2(canvas_size.x / max(canvas_size.y, 1.0), 1.0);
+    float shadow_occ = 0.0;
+
+    if (shadow_amount > 0.001 && subj_cov < 0.999) {
+        if (has_shadow_field != 0) {
+            float3 sf = shadow_field_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb;
+            shadow_occ = saturate(sf.r * shadow_amount * (1.0 - subj_cov));
+        } else {
+            float2 sh_uv = v.uv - shadow_offset / aspect_m;
+            float s_acc = 0.0;
+            float2 st = float2(0.002 + shadow_softness * 0.007, 0.002 + shadow_softness * 0.007);
+            st.x /= aspect_m.x;
+            [unroll]
+            for (int sy = -1; sy <= 1; ++sy) {
+                [unroll]
+                for (int sx = -1; sx <= 1; ++sx) {
+                    s_acc += coverage_tex.SampleLevel(linear_clamp, sh_uv + float2((float)sx, (float)sy) * st, 0.0).r;
+                }
+            }
+            shadow_occ = saturate((s_acc / 9.0) * shadow_amount * (1.0 - subj_cov));
+        }
+    }
+
     // Scene Light & Gobos
     [branch]
     if (light_active != 0 && light_opacity > 0.001) {
         float plane = lerp(1.0, subject_plane_scale, subj_cov);
-        float2 aspect_m = float2(canvas_size.x / max(canvas_size.y, 1.0), 1.0);
-        float shadow_occ = 0.0;
-
-        if (shadow_amount > 0.001 && subj_cov < 0.999) {
-            if (has_shadow_field != 0) {
-                float3 sf = shadow_field_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb;
-                shadow_occ = saturate(sf.r * shadow_amount * (1.0 - subj_cov));
-            } else {
-                float2 sh_uv = v.uv - shadow_offset / aspect_m;
-                float s_acc = 0.0;
-                float2 st = float2(0.002 + shadow_softness * 0.007, 0.002 + shadow_softness * 0.007);
-                st.x /= aspect_m.x;
-                [unroll]
-                for (int sy = -1; sy <= 1; ++sy) {
-                    [unroll]
-                    for (int sx = -1; sx <= 1; ++sx) {
-                        s_acc += coverage_tex.SampleLevel(linear_clamp, sh_uv + float2((float)sx, (float)sy) * st, 0.0).r;
-                    }
-                }
-                shadow_occ = saturate((s_acc / 9.0) * shadow_amount * (1.0 - subj_cov));
-            }
-        }
-
         if (light_mode == 1) {
             // Light Wash (primary directional wash blend)
             if (wash_intensity > 0.001 && light_surface_opacity > 0.001) {
-                float2 origin = light_pos - 2.0 * light_travel;
-                float d = length(v.uv - origin);
-                float fall = saturate(1.0 - d / max(light_size * 2.0, 0.1));
-                fall = fall * fall * (3.0 - 2.0 * fall);
+                float fall = wash_falloff(v.uv) * (1.0 - shadow_occ * shadow_follow);
                 float3 wash_lin = light_color * spectral_match_tint(v.uv) * fall * wash_intensity;
                 int bmode = (wash_blend_mode == 0) ? 2 : ((wash_blend_mode == 2) ? 5 : 1);
-                float3 washed = dec_blend(apply_blend_mode(enc_blend(lin), enc_blend(wash_lin), bmode));
+                float3 washed = blend_lin(lin, wash_lin, bmode);
                 lin = lerp(lin, washed, saturate(light_surface_opacity) * recv_light);
             }
             lin *= (1.0 - shadow_occ * (1.0 - shadow_follow));
@@ -639,7 +690,7 @@ float4 PSPrepareAndLight(VertData v) : TARGET
                 f_sharp = cg.a;
                 f_soft = cg.a;
                 if (custom_gobo_style == 2)
-                    gobo_tint = decode_in(cg.rgb);
+                    gobo_tint = decode_srgb(cg.rgb);
             }
             float gobo_t = lerp(1.0, f_sharp, gobo_amount);
             gobo_t *= (1.0 - shadow_occ);
@@ -662,16 +713,10 @@ float4 PSPrepareAndLight(VertData v) : TARGET
                 float2 dc = dir_coords(v.uv, plane);
                 float feather = max(0.01, light_size * light_softness);
                 beam = lerp(1.0 - smoothstep(light_size - feather, light_size + feather, abs(dc.x)), 1.0, light_coverage_full);
+                pool = light_color * beam;
                 fall = exp2(-max(dc.y, 0.0) * light_falloff);
             } else {
-                float r = max(0.02, light_size);
-                float feather = max(0.005, r * light_softness * 0.25);
-                float dist = spot_distance(v.uv, plane);
-                beam = 1.0 - smoothstep(r - feather, r + feather, dist);
-                // Warm/cool chromatic edge fringe
-                float ed = (dist - r) / feather;
-                float warm = exp2(-2.0 * pow((ed + 0.2) / 1.3, 2.0));
-                pool = light_color * beam + light_edge_color * (warm * 0.28);
+                pool = spot_pool(spot_distance(v.uv, plane));
                 fall = spot_falloff(v.uv, plane);
             }
             float amb = exp2(-light_darkness * light_surface_opacity);
@@ -681,12 +726,14 @@ float4 PSPrepareAndLight(VertData v) : TARGET
             lin = lerp(lin, lit_spot, saturate(light_surface_opacity) * recv_light);
             lin *= (1.0 - shadow_occ * (1.0 - shadow_follow));
         }
+    } else {
+        lin *= 1.0 - shadow_occ;
+    }
 
-        // Optional reactive tint bleed into shadow regions
-        if (shadow_source_color > 0.001 && shadow_occ > 0.001 && has_reactive != 0) {
-            float3 sh_tint = 1.0 + r_light.rgb * (shadow_source_color * 0.6 * r_light.a);
-            lin = lerp(lin, lin * sh_tint, shadow_occ);
-        }
+    // Optional reactive tint bleed into shadow regions
+    if (shadow_source_color > 0.001 && shadow_occ > 0.001 && has_reactive != 0) {
+        float3 sh_tint = 1.0 + r_light.rgb * (shadow_source_color * 0.6 * r_light.a);
+        lin = lerp(lin, lin * sh_tint, shadow_occ);
     }
 
     // 3D Particle Cast-Light (top half = Subject plane, bottom half = Background plane)
@@ -749,13 +796,10 @@ float4 PSApplyExtraLight(VertData v) : TARGET
 
     if (light_mode == 1) {
         if (wash_intensity > 0.001) {
-            float2 origin = light_pos - 2.0 * light_travel;
-            float d = length(v.uv - origin);
-            float fall = saturate(1.0 - d / max(light_size * 2.0, 0.1));
-            fall = fall * fall * (3.0 - 2.0 * fall);
+            float fall = wash_falloff(v.uv);
             float3 wash_lin = light_color * spectral_match_tint(v.uv) * fall * wash_intensity;
             int bmode = (wash_blend_mode == 0) ? 2 : ((wash_blend_mode == 2) ? 5 : 1);
-            float3 washed = dec_blend(apply_blend_mode(enc_blend(lin), enc_blend(wash_lin), bmode));
+            float3 washed = blend_lin(lin, wash_lin, bmode);
             lin = lerp(lin, washed, w);
         }
     } else if (gobo_mode > 0) {
@@ -781,7 +825,7 @@ float4 PSApplyExtraLight(VertData v) : TARGET
             float4 cg = sample_custom_gobo(dc);
             f_sharp = cg.a;
             if (custom_gobo_style == 2)
-                gobo_tint = decode_in(cg.rgb);
+                gobo_tint = decode_srgb(cg.rgb);
         }
         float gobo_t = lerp(1.0, f_sharp, gobo_amount);
         lin += base_lin * light_color * gobo_tint * (max(exp2(light_brightness_ev) - 1.0, 0.0) * gobo_t * env * w);
@@ -793,15 +837,10 @@ float4 PSApplyExtraLight(VertData v) : TARGET
             float2 dc = dir_coords(v.uv, plane);
             float feather = max(0.01, light_size * light_softness);
             beam = lerp(1.0 - smoothstep(light_size - feather, light_size + feather, abs(dc.x)), 1.0, light_coverage_full);
+            pool = light_color * beam;
             fall = exp2(-max(dc.y, 0.0) * light_falloff);
         } else {
-            float r = max(0.02, light_size);
-            float feather = max(0.005, r * light_softness * 0.25);
-            float dist = spot_distance(v.uv, plane);
-            beam = 1.0 - smoothstep(r - feather, r + feather, dist);
-            float ed = (dist - r) / feather;
-            float warm = exp2(-2.0 * pow((ed + 0.2) / 1.3, 2.0));
-            pool = light_color * beam + light_edge_color * (warm * 0.28);
+            pool = spot_pool(spot_distance(v.uv, plane));
             fall = spot_falloff(v.uv, plane);
         }
         lin += base_lin * pool * (max(exp2(light_brightness_ev) - 1.0, 0.0) * fall * w);
@@ -814,17 +853,49 @@ technique ApplyExtraLight {
 }
 
 // -------------------------------------------------------------------------
+// Technique 5b: ApplyFog (5 textures) - drifting fog behind, and thinner in front of, the Subject
+// -------------------------------------------------------------------------
+float4 PSApplyFog(VertData v) : TARGET
+{
+    float4 lit_px = lit_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+    float alpha = lit_px.a;
+    if (alpha <= 1e-5)
+        return lit_px;
+    float4 cov = coverage_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+    float subj = (has_subject != 0) ? saturate(cov.r / max(alpha, 1e-4)) : 0.0;
+    float recv = saturate(cov.b / max(alpha, 1e-4));
+    if (has_aux_policy != 0)
+        recv *= saturate(aux_policy_tex.SampleLevel(linear_clamp, v.uv, 0.0).g);
+
+    float2 dens = fog_density_tex.SampleLevel(linear_clamp, v.uv, 0.0).rg;
+    float3 glow = max(fog_light_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb, 0.0);
+    // Everything behind you, only a thin veil across you
+    float thick = dens.r * 2.4 * (1.0 - subj) + dens.g * lerp(1.2, 0.20, subj);
+    float t = exp(-thick * fog_amount * recv);
+    glow *= lerp(0.55, 1.4, saturate(dens.r * 0.7 * (1.0 - subj) + dens.g * 0.5)); // thick folds catch more light
+    return float4(max(lit_px.rgb, 0.0) * t + glow * (1.0 - t), alpha);
+}
+
+technique ApplyFog {
+    pass { vertex_shader = VSDefault(v); pixel_shader = PSApplyFog(v); }
+}
+
+// -------------------------------------------------------------------------
 // Rational Tone Stage Helpers
 // -------------------------------------------------------------------------
+// The curves are pinned at 0 and 1; energy above 1.0 is carried through so hot highlights
+// never fold back towards black.
 float3 eval_tone_curve(float3 v, float4 c, float center_w)
 {
-    float3 d = ((c.w * v + c.z) * v + c.y) * v + c.x;
-    return max(v + d / max(1.0 + center_w * v * (1.0 - v), 0.5), 0.0);
+    float3 x = saturate(v);
+    float3 d = ((c.w * x + c.z) * x + c.y) * x + c.x;
+    return max(x + d / max(1.0 + center_w * x * (1.0 - x), 0.5), 0.0) + (v - x);
 }
 
 float eval_tone_darken(float v, float amt, float2 resp)
 {
-    float g = 1.0 + lerp(resp.x, resp.y, v) / max(1.0 + 0.5 * v * (1.0 - v), 0.5);
+    float x = saturate(v);
+    float g = 1.0 + lerp(resp.x, resp.y, x) / max(1.0 + 0.5 * x * (1.0 - x), 0.5);
     return max((1.0 + amt) * v * max(g, 0.0), 0.0);
 }
 
@@ -844,7 +915,12 @@ float3 apply_tone_stage(float3 rgb)
     }
 
     if (abs(tone_contrast) > 1e-4) {
-        c = eval_tone_curve(c, tone_contrast_curve, tone_contrast > 0.0 ? -1.0 : -2.0);
+        // Contrast pivots on perceptual mid-grey, so the curve runs on display-encoded values.
+        float3 over = max(c - 1.0, 0.0);
+        float3 e = saturate(c);
+        e = float3(srgb_enc_ch(e.r), srgb_enc_ch(e.g), srgb_enc_ch(e.b));
+        e = eval_tone_curve(e, tone_contrast_curve, tone_contrast > 0.0 ? -1.0 : -2.0);
+        c = decode_srgb(e) + over;
     }
 
     float lum = luma709(c);
@@ -899,12 +975,15 @@ float4 PSFinishComposite(VertData v) : TARGET
         float3 bf = max(bloom_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb, 0.0);
         float intensity = saturate(screen_intensity);
         if (screen_mode == 1) {
-            float3 soft = dec_blend(apply_blend_mode(enc_blend(lin), enc_blend(bf * 0.25), 1));
-            float3 sl = apply_blend_mode(saturate(bf * 0.22), saturate(lin), 3);
-            float3 res = lerp(soft, sl, 0.65 + 0.25 * intensity);
-            lin = lerp(lin, res, (0.25 + 0.25 * intensity) * screen_opacity * recv_screen);
+            // Orton-style glow: screened veil + soft-light contrast from the blurred image
+            float3 soft = blend_lin(lin, bf * 0.25, 1);
+            float3 sl = blend_lin(lin, bf, 3);
+            float3 res = lerp(soft, sl, 0.5);
+            lin = lerp(lin, res, (0.35 + 0.45 * intensity) * screen_opacity * recv_screen);
         } else if (screen_mode == 2) {
-            float3 diffused = lerp(max(lin, bf), apply_blend_mode(saturate(bf), saturate(lin), 3), screen_contrast);
+            // Pro-mist diffusion: highlights bleed outwards and lift the surrounding tone
+            float3 veil = max(lin, bf) + bf * 0.2;
+            float3 diffused = lerp(veil, blend_lin(lin, bf, 3), screen_contrast);
             lin = lerp(lin, diffused, intensity * screen_opacity * recv_screen);
         } else if (screen_mode == 3) {
             float3 hf = max(highlight_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb, 0.0);
@@ -912,7 +991,7 @@ float4 PSFinishComposite(VertData v) : TARGET
             float3 glow_col = hf * energy;
             float gl = luma709(glow_col);
             glow_col = max(lerp(float3(gl, gl, gl), glow_col, 1.15 + 0.7 * intensity), 0.0);
-            float3 scr = dec_blend(apply_blend_mode(enc_blend(lin), enc_blend(glow_col), 1));
+            float3 scr = blend_lin(lin, glow_col, 1);
             lin = lerp(lin, scr, screen_opacity * recv_screen);
         }
     }
@@ -938,7 +1017,7 @@ float4 PSFinishComposite(VertData v) : TARGET
             float3 wrap_src = (screen_mode > 0)
                 ? max(bloom_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb, 0.0)
                 : (bg_sample / max(outside, 1e-4));
-            float3 wrapped = dec_blend(apply_blend_mode(enc_blend(lin), enc_blend(wrap_src * 0.85), 1));
+            float3 wrapped = blend_lin(lin, wrap_src * 0.85, 1);
             lin = lerp(lin, wrapped, edge * saturate(light_wrap));
         }
     }
@@ -963,6 +1042,11 @@ float4 PSFinishComposite(VertData v) : TARGET
     // Perceptual Tone Stage
     float3 graded = apply_tone_stage(lin);
     float3 disp = encode_out(graded);
+    if (fog_amount > 0.001) {
+        // Fog is one long smooth gradient: half a code value of fixed noise hides 8-bit banding
+        float n = frac(52.9829189 * frac(dot(floor(v.uv * canvas_size), float2(0.06711056, 0.00583715))));
+        disp = max(disp + (n - 0.5) / 255.0, 0.0);
+    }
     float4 out_col = float4(disp * alpha, alpha);
 
     // Composite Excluded / Protected Items (chat, alerts, HUD) cleanly on top,
@@ -975,7 +1059,7 @@ float4 PSFinishComposite(VertData v) : TARGET
                 ? max(highlight_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb, 0.0)
                 : max(bloom_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb, 0.0);
             float spill_w = prot_spill * screen_opacity * (0.35 + 0.65 * saturate(screen_intensity));
-            float3 spilled = dec_blend(apply_blend_mode(enc_blend(pr_lin), enc_blend(sp_src * 0.65), 1));
+            float3 spilled = blend_lin(pr_lin, sp_src * 0.65, 1);
             pr.rgb = encode_out(lerp(pr_lin, spilled, spill_w)) * pr.a;
         }
         out_col = pr + out_col * (1.0 - pr.a);
@@ -989,7 +1073,7 @@ technique FinishComposite {
 }
 
 // -------------------------------------------------------------------------
-// Technique 7: PresentDebugOrMix (Master Intensity + 6 Diagnostic Views, <= 7 tex)
+// Technique 7: PresentDebugOrMix (Master Intensity + 6 Diagnostic Views, <= 8 tex)
 //   1: scene_tex (unlit base)
 //   2: lit_tex (final composited result)
 //   3: coverage_tex (packed masks)
@@ -997,11 +1081,17 @@ technique FinishComposite {
 //   5: reactive_spatial_tex (16x9 ambilight grid)
 //   6: shadow_field_tex
 //   7: rays_tex
+//   8: protected_tex (excluded chat / alerts / HUD)
 // -------------------------------------------------------------------------
 float4 PSPresentDebugOrMix(VertData v) : TARGET
 {
     float4 orig = scene_tex.SampleLevel(linear_clamp, v.uv, 0.0);
     float4 final_px = lit_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+    // scene_tex has no protected items: put them back so mixing never fades chat or alerts.
+    if (has_protected != 0) {
+        float4 pr = protected_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+        orig = pr + orig * (1.0 - pr.a);
+    }
     if (debug_view == 1) {
         // 50/50 Before/After Split Screen with subtle #3CA0FF divider
         if (abs(v.uv.x - 0.5) < 0.0018)

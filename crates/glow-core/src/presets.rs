@@ -183,7 +183,7 @@ pub fn compositor_preset(id: i32) -> Option<CompositorPresetOut> {
             name: cstr(b"Ambilight Gamer\0"),
             subject_depth: 0.50,
             screen_mode: 3,
-            screen_intensity: 0.45,
+            screen_intensity: 0.28,
             screen_opacity: 0.65,
             screen_threshold: 0.62,
             light_wrap: 0.22,
@@ -271,7 +271,7 @@ pub fn compositor_preset(id: i32) -> Option<CompositorPresetOut> {
             name: cstr(b"Cyberpunk Neon Wash\0"),
             subject_depth: 0.58,
             screen_mode: 3,
-            screen_intensity: 0.68,
+            screen_intensity: 0.24,
             screen_opacity: 0.85,
             screen_spread: 3.2,
             screen_threshold: 0.52,
@@ -294,7 +294,7 @@ pub fn compositor_preset(id: i32) -> Option<CompositorPresetOut> {
             name: cstr(b"Campfire Warmth\0"),
             subject_depth: 0.48,
             screen_mode: 3,
-            screen_intensity: 0.42,
+            screen_intensity: 0.25,
             screen_opacity: 0.70,
             background_exposure_ev: -0.60,
             tint_argb: 0xFFFFCCA0,
@@ -333,7 +333,7 @@ pub fn compositor_preset(id: i32) -> Option<CompositorPresetOut> {
             name: cstr(b"VTuber Stage Pop\0"),
             subject_depth: 0.62,
             screen_mode: 3,
-            screen_intensity: 0.50,
+            screen_intensity: 0.30,
             screen_opacity: 0.76,
             screen_threshold: 0.60,
             subject_exposure_ev: 0.18,
@@ -690,6 +690,22 @@ pub fn atmosphere_mode(mode_id: i32) -> Option<AtmosphereModeOut> {
             depth_blur: 0.75,
             ..base
         },
+        ATMO_CATS => AtmosphereModeOut {
+            name: cstr(b"Chibi Cats\0"),
+            shape: SHAPE_CAT_HEAD,
+            count: 26,
+            size: 22.0,
+            size_variation: 0.45,
+            opacity: 1.0,
+            body_opacity: 1.0,
+            emission: 0.0,
+            color_argb: 0xFFFFF6EA,
+            drift_speed: 20.0,
+            wander: 0.80,
+            cast_light: 0.0,
+            depth_blur: 0.45,
+            ..base
+        },
         _ => return None,
     })
 }
@@ -712,7 +728,7 @@ mod tests {
         }
         assert!(light_preset(99).is_none());
 
-        for i in 0..10 {
+        for i in 0..=10 {
             let p = atmosphere_mode(i).expect("atmo mode");
             assert!(!p.name.is_null());
             assert!(p.count > 0);

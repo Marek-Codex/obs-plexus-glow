@@ -13,8 +13,8 @@ use glow_core::color::{
     ReactiveTiming, ToneInput, ToneUniforms,
 };
 use glow_core::lighting::{
-    build_rim_uniforms, build_spotlight_uniforms, plan_kawase, KawasePlan, RimInput, RimUniforms,
-    SpotlightInput, SpotlightUniforms,
+    build_rim_uniforms, build_spotlight_uniforms, lightning_strike, plan_kawase, KawasePlan,
+    LightningStrike, RimInput, RimUniforms, SpotlightInput, SpotlightUniforms,
 };
 use glow_core::particles::{ParticleSettings, ParticleSystem, ParticleVertex, SplashVertex};
 use glow_core::presets::{
@@ -28,6 +28,18 @@ pub unsafe extern "C" fn glow_build_tone_uniforms(input: *const ToneInput, out: 
         return;
     }
     *out = build_tone_uniforms(&*input);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glow_lightning_strike(
+    time_sec: f64,
+    speed: f32,
+    phase: f32,
+    out: *mut LightningStrike,
+) {
+    if !out.is_null() {
+        *out = lightning_strike(time_sec, speed, phase);
+    }
 }
 
 #[no_mangle]

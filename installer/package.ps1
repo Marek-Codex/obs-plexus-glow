@@ -9,7 +9,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Version = "1.1.0"
+$Version = "1.2.0"
 $Root = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $Root "dist"
 $StageRoot = Join-Path $DistDir "stage"
@@ -42,8 +42,8 @@ Copy-Item -Path (Join-Path $Root "data\shaders\*.effect") -Destination $ShadersS
 Copy-Item -Path (Join-Path $Root "LICENSE") -Destination (Join-Path $StageRoot "LICENSE") -Force
 
 $StagedShaders = Get-ChildItem -Path $ShadersStage -Filter "*.effect" -File
-if ($StagedShaders.Count -ne 5) {
-    throw "Expected 5 staged .effect shaders, found $($StagedShaders.Count)"
+if ($StagedShaders.Count -ne 6) {
+    throw "Expected 6 staged .effect shaders, found $($StagedShaders.Count)"
 }
 Write-Host "    Staged $($StagedShaders.Count) HLSL .effect shaders."
 

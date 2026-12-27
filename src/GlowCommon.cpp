@@ -155,11 +155,12 @@ gs_effect_t *load_effect_checked(const char *rel_path)
 }
 
 bool capture_filter_input(obs_source_t *filter_src, gs_texrender_t *&input_slot,
-                          uint32_t w, uint32_t h, enum gs_color_format fmt)
+                          uint32_t w, uint32_t h, enum gs_color_format fmt,
+                          enum gs_color_space space)
 {
     if (!filter_src || w == 0 || h == 0)
         return false;
-    if (!obs_source_process_filter_begin(filter_src, fmt, OBS_ALLOW_DIRECT_RENDERING))
+    if (!obs_source_process_filter_begin_with_color_space(filter_src, fmt, space, OBS_ALLOW_DIRECT_RENDERING))
         return false;
     gs_texrender_t *dst = ensure_target(input_slot, fmt);
     if (!dst) {
@@ -167,7 +168,7 @@ bool capture_filter_input(obs_source_t *filter_src, gs_texrender_t *&input_slot,
         return false;
     }
     gs_texrender_reset(dst);
-    if (!gs_texrender_begin(dst, w, h)) {
+    if (!gs_texrender_begin_with_color_space(dst, w, h, space)) {
         obs_source_skip_video_filter(filter_src);
         return false;
     }
@@ -232,16 +233,18 @@ obs_source_t *resolve_source_by_name_or_uuid(const std::string &name,
 bool render_external_source_safe(obs_source_t *self_source, const std::string &name,
                                  const std::string &uuid,
                                  gs_texrender_t *&slot, uint32_t out_w, uint32_t out_h,
-                                 enum gs_color_format fmt, gs_texture_t **out_tex,
+                                 enum gs_color_format fmt, enum gs_color_space space,
+                                 gs_texture_t **out_tex,
                                  std::string *out_resolved_uuid,
-                                 uint32_t *out_src_w, uint32_t *out_src_h)
+                                 std::string *out_resolved_name)
 {
     if (out_tex)
         *out_tex = nullptr;
     if ((name.empty() && uuid.empty()) || out_w == 0 || out_h == 0)
         return false;
 
-    obs_source_t *ext = resolve_source_by_name_or_uuid(name, uuid, out_resolved_uuid, nullptr);
+    obs_source_t *ext = resolve_source_by_name_or_uuid(name, uuid, out_resolved_uuid,
+                                                       out_resolved_name);
     if (!ext)
         return false;
 
@@ -270,7 +273,7 @@ bool render_external_source_safe(obs_source_t *self_source, const std::string &n
 
     bool ok = false;
     gs_texrender_reset(dst);
-    if (gs_texrender_begin(dst, out_w, out_h)) {
+    if (gs_texrender_begin_with_color_space(dst, out_w, out_h, space)) {
         ActiveRenderGuard guard(ext);
         const vec4 zero = {0.0f, 0.0f, 0.0f, 0.0f};
         gs_clear(GS_CLEAR_COLOR, &zero, 0.0f, 0);
@@ -293,10 +296,6 @@ bool render_external_source_safe(obs_source_t *self_source, const std::string &n
         return false;
     if (out_tex)
         *out_tex = tex;
-    if (out_src_w)
-        *out_src_w = sw;
-    if (out_src_h)
-        *out_src_h = sh;
     return true;
 }
 
@@ -505,20 +504,13 @@ bool sceneitem_visible_or_hiding(obs_sceneitem_t *item)
     return hiding;
 }
 
-std::string subject_setting_key(obs_sceneitem_t *item)
-{
-    if (!item)
-        return {};
-    return "subject_" + std::to_string(obs_sceneitem_get_id(item));
-}
-
 std::string subject_setting_key_qualified(obs_scene_t *scene, obs_sceneitem_t *item,
                                           bool is_root_scene)
 {
     if (!item)
         return {};
     if (is_root_scene || !scene)
-        return subject_setting_key(item);
+        return "subject_" + std::to_string(obs_sceneitem_get_id(item));
     obs_source_t *ss = obs_scene_get_source(scene);
     const char *id_str = ss ? obs_source_get_uuid(ss) : nullptr;
     if (!id_str || !*id_str)
@@ -537,7 +529,7 @@ bool is_glow_light_source(obs_source_t *src)
     if (!src)
         return false;
     const char *id = obs_source_get_unversioned_id(src);
-    return id && std::strcmp(id, "plexus_glow_light_source") == 0;
+    return id && std::strcmp(id, kSceneLightSourceId) == 0;
 }
 
 bool is_glow_atmosphere_source(obs_source_t *src)
@@ -545,7 +537,7 @@ bool is_glow_atmosphere_source(obs_source_t *src)
     if (!src)
         return false;
     const char *id = obs_source_get_unversioned_id(src);
-    return id && std::strcmp(id, "plexus_glow_atmosphere_source") == 0;
+    return id && std::strcmp(id, kAtmosphereSourceId) == 0;
 }
 
 double glow_animation_seconds()

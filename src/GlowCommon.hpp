@@ -14,6 +14,50 @@
 
 namespace plexus::glow {
 
+// Canonical OBS source / filter IDs (shared across all translation units).
+constexpr const char *kCompositorFilterId = "plexus_glow_compositor_filter";
+constexpr const char *kSceneLightSourceId = "plexus_glow_light_source";
+constexpr const char *kAtmosphereSourceId = "plexus_glow_atmosphere_source";
+constexpr const char *kControlsFilterId   = "plexus_glow_controls_filter";
+
+inline void fx_set_int(gs_effect_t *fx, const char *n, int v)
+{
+    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n))
+        gs_effect_set_int(p, v);
+}
+inline void fx_set_float(gs_effect_t *fx, const char *n, float v)
+{
+    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n))
+        gs_effect_set_float(p, v);
+}
+inline void fx_set_vec2(gs_effect_t *fx, const char *n, float x, float y)
+{
+    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n)) {
+        vec2 v = {x, y};
+        gs_effect_set_vec2(p, &v);
+    }
+}
+inline void fx_set_vec3(gs_effect_t *fx, const char *n, const float rgb[3])
+{
+    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n)) {
+        vec3 v;
+        vec3_set(&v, rgb[0], rgb[1], rgb[2]);
+        gs_effect_set_vec3(p, &v);
+    }
+}
+inline void fx_set_vec4(gs_effect_t *fx, const char *n, const float q[4])
+{
+    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n)) {
+        vec4 v = {q[0], q[1], q[2], q[3]};
+        gs_effect_set_vec4(p, &v);
+    }
+}
+inline void fx_set_tex(gs_effect_t *fx, const char *n, gs_texture_t *t, gs_texture_t *fb)
+{
+    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n))
+        gs_effect_set_texture(p, t ? t : fb);
+}
+
 enum gs_color_format pick_target_format(enum gs_color_space cs);
 bool is_srgb_space(enum gs_color_space cs);
 
@@ -22,7 +66,8 @@ void destroy_target(gs_texrender_t *&slot);
 gs_effect_t *load_effect_checked(const char *rel_path);
 
 bool capture_filter_input(obs_source_t *filter_src, gs_texrender_t *&input_slot,
-                          uint32_t w, uint32_t h, enum gs_color_format fmt);
+                          uint32_t w, uint32_t h, enum gs_color_format fmt,
+                          enum gs_color_space space);
 
 // Resolves a source by UUID first (rename-proof!), falling back to display name.
 // Caller owns the returned obs_source_t* reference (release with obs_source_release).
@@ -34,9 +79,9 @@ obs_source_t *resolve_source_by_name_or_uuid(const std::string &name,
 bool render_external_source_safe(obs_source_t *self_source, const std::string &name,
                                  const std::string &uuid,
                                  gs_texrender_t *&slot, uint32_t out_w, uint32_t out_h,
-                                 enum gs_color_format fmt, gs_texture_t **out_tex,
+                                 enum gs_color_format fmt, enum gs_color_space space, gs_texture_t **out_tex,
                                  std::string *out_resolved_uuid = nullptr,
-                                 uint32_t *out_src_w = nullptr, uint32_t *out_src_h = nullptr);
+                                 std::string *out_resolved_name = nullptr);
 
 bool source_tree_contains(obs_source_t *root, obs_source_t *needle);
 
@@ -84,7 +129,6 @@ struct AudioMeterState {
     std::string attached_name;
     std::string attached_uuid;
     bool attached = false;
-    float recheck_accum = 0.0f;
 
     std::mutex dsp_mutex;
     GlowAudioAnalyzer *analyzer = nullptr;
@@ -117,7 +161,6 @@ bool sceneitem_visible_or_hiding(obs_sceneitem_t *item);
 // Returns a stable unique key for a sceneitem:
 // - Root scene: "subject_<id>" (100% backward-compatible with v1.0.0)
 // - Nested group: "subject_grp_<uuid_or_name>_<id>" (prevents ID collisions across groups)
-std::string subject_setting_key(obs_sceneitem_t *item);
 std::string subject_setting_key_qualified(obs_scene_t *scene, obs_sceneitem_t *item,
                                           bool is_root_scene);
 

@@ -1,4 +1,4 @@
-// OBS Plexus Glow (v1.0.0) — Reactive Spatial Ambilight, Auto-Exposure & Color Match
+// OBS Plexus Glow — Reactive Spatial Ambilight, Auto-Exposure & Color Match
 // Self-contained HLSL .effect (no #include).
 
 uniform float4x4 ViewProj;
@@ -151,7 +151,11 @@ float4 PSGlobalStatsAnalyze(VertData v) : TARGET
         float a = (cur.r > prev.r) ? exposure_up_alpha : exposure_down_alpha;
         return lerp(prev, cur, a);
     }
-    return lerp(prev, cur, attack_alpha);
+    float4 sm = lerp(prev, cur, attack_alpha);
+    // Angles wrap at +/-180 deg, so derive the angle from the smoothed centroid, never blend it.
+    if (slot == 3)
+        sm.z = atan2(sm.x - 0.5, 0.5 - sm.y);
+    return sm;
 }
 
 // -------------------------------------------------------------------------

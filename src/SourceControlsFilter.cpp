@@ -10,7 +10,7 @@ namespace {
 
 using namespace plexus::glow;
 
-constexpr const char *kSourceId = "plexus_glow_controls_filter";
+constexpr const char *kSourceId = kControlsFilterId;
 constexpr const char *kMode = "treatment_mode"; // 0=Exclude, 1=Exclude+Tweaks, 2=Customize
 constexpr const char *kAllowSpill = "allow_spill";
 constexpr const char *kSpillAmount = "spill_amount";

@@ -16,7 +16,7 @@ namespace {
 
 using namespace plexus::glow;
 
-constexpr const char *kSourceId = "plexus_glow_light_source";
+constexpr const char *kSourceId = kSceneLightSourceId;
 constexpr const char *kPreset = "quick_preset";
 constexpr const char *kLightMode = "light_mode";
 constexpr const char *kOpacity = "opacity";
@@ -416,7 +416,7 @@ bool light_mode_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s)
     show(kDarkness, is_spot);
     show(kTilt, is_spot);
     show(kFalloff, !is_wash);
-    show(kCoverageFull, mode >= GLOW_LIGHT_DIRECTIONAL);
+    show(kCoverageFull, !is_spot);
     show(kEdgeColor, is_spot || is_canopy);
     show("grp_canopy", is_canopy);
     show("grp_gobo", is_gobo);

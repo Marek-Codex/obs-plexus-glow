@@ -1,6 +1,6 @@
-// OBS Plexus Glow (v1.0.0) — 3D Depth-Participating Atmosphere Shader
-// 11 analytical shapes (including Heart SDF, Star SDF, 4 fractured Embers, Sakura Petal,
-// Bokeh Disc, Rain Streak w/ sheen, Custom 4x4 Sprite Atlas), Subject occlusion,
+// OBS Plexus Glow — 3D Depth-Participating Atmosphere Shader
+// 13 analytical/sprite shapes (including Heart SDF, Star SDF, 4 fractured Embers, Sakura Petal,
+// Bokeh Disc, Air Bubble, Cat Head, Rain Streak w/ sheen, Custom 4x4 Sprite Atlas), Subject occlusion,
 // Scene Light reception, 3D Particle Cast-Light field, Rain Splashes, and Depth Guide.
 // Self-contained HLSL .effect (no #include).
 
@@ -58,6 +58,8 @@ uniform float receiver_plane = 1.0;
 
 // Output mode: 0=Normal, 1=DepthGuide
 uniform int render_depth_guide = 0;
+uniform int encode_output = 0;     // 1 when drawing straight onto an sRGB canvas (standalone)
+uniform int scene_is_srgb = 1;
 
 struct ParticleVertIn {
     float4 pos      : POSITION;
@@ -115,16 +117,147 @@ float3 dec_srgb(float3 c)
     return pow(max(c, 1e-6), float3(2.2, 2.2, 2.2));
 }
 
-float particle_radius_px(float grain, float plane, out float focus_out)
+float3 dec_scene(float3 c)
 {
-    float base_proj = 0.85 / max(plane, 0.45);
-    float proj = lerp(1.0, base_proj, saturate(particle_depth_scale));
+    return (scene_is_srgb != 0) ? dec_srgb(c) : max(c, 0.0);
+}
+
+// The compositor wants premultiplied linear; a plain OBS canvas wants premultiplied sRGB.
+float4 finish_premul(float3 rgb, float a)
+{
+    if (encode_output == 0 || a <= 1e-5)
+        return float4(rgb, a);
+    float3 enc = pow(max(rgb / a, 0.0), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    return float4(enc * a, a);
+}
+
+float particle_pad()
+{
+    return (particle_shape == 6 || particle_shape == 7 || particle_shape == 3) ? 1.85 : 1.45;
+}
+
+float seg_dist(float2 p, float2 a, float2 b)
+{
+    float2 ab = b - a;
+    return length(p - a - ab * saturate(dot(p - a, ab) / max(dot(ab, ab), 1e-6)));
+}
+
+float2 tri_edge(float2 p, float2 a, float2 b, float s)
+{
+    float2 e = b - a;
+    float2 w = p - a;
+    float2 q = w - e * saturate(dot(w, e) / dot(e, e));
+    return float2(dot(q, q), s * (w.x * e.y - w.y * e.x));
+}
+
+float sd_triangle(float2 p, float2 a, float2 b, float2 c)
+{
+    float s = sign((b.x - a.x) * (a.y - c.y) - (b.y - a.y) * (a.x - c.x));
+    float2 d = min(min(tri_edge(p, a, b, s), tri_edge(p, b, c, s)), tri_edge(p, c, a, s));
+    return -sqrt(d.x) * sign(d.y);
+}
+
+// Sticker-style cat head. Returns linear colour + coverage; "var" picks the face, "stripes" the forehead.
+float4 cat_sticker(float2 p, float3 fur, float var, float stripes, float px, float blur)
+{
+    float aa = clamp(1.1 / max(px, 1.0), 0.015, 0.30) + blur;
+    float lw = max(0.038, 0.55 / max(px, 1.0)); // half line width, never thinner than about a pixel
+    float2 m = float2(abs(p.x), p.y);
+
+    // Wide squishy head with two ears
+    float2 q = p - float2(0.0, 0.14);
+    float2 er = float2(0.88, 0.66);
+    float k0 = length(q / er);
+    float head = k0 * (k0 - 1.0) / max(length(q / (er * er)), 1e-3);
+    float ear = sd_triangle(m, float2(0.82, 0.02), float2(0.70, -0.82), float2(0.20, -0.40)) - 0.07;
+    float body = min(head, ear);
+
+    float3 ink = float3(0.022, 0.014, 0.026);
+    float3 pink = float3(1.0, 0.27, 0.36);
+    float cov = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, body - 0.19);
+    float3 c = float3(0.96, 0.96, 0.96);                                     // sticker border
+    c = lerp(c, ink, 1.0 - smoothstep(-aa * 0.5, aa * 0.5, body - 0.075));   // outline
+    c = lerp(c, fur, 1.0 - smoothstep(-aa * 0.5, aa * 0.5, body + 0.02));    // fur
+    float inner = sd_triangle(m, float2(0.70, -0.22), float2(0.66, -0.62), float2(0.40, -0.40)) - 0.02;
+    c = lerp(c, pink * float3(1.0, 1.25, 1.2), (1.0 - smoothstep(-aa * 0.5, aa * 0.5, inner)) * 0.85);
+    float2 bl = (m - float2(0.57, 0.36)) / float2(0.15, 0.09);
+    c = lerp(c, pink, exp2(-dot(bl, bl) * 1.6) * 0.75);                      // blush
+
+    // Everything drawn in ink shares one distance
+    float d = 1e3;
+    int face = (int)min(var * 4.0, 3.0);
+    bool arc_eye = (face == 1) || (face == 3 && p.x > 0.0);
+    float2 e = m - float2(0.37, 0.13);
+    if (face == 2) {
+        d = min(seg_dist(e, float2(0.11, -0.10), float2(-0.10, 0.0)),
+                seg_dist(e, float2(0.11, 0.10), float2(-0.10, 0.0))) - lw; // > <
+    } else if (arc_eye) {
+        float2 u = e - float2(0.0, 0.05);
+        d = (u.y < 0.0 ? abs(length(u) - 0.12) : length(float2(abs(u.x) - 0.12, u.y))) - lw; // ^ ^
+    } else {
+        d = (length(e / float2(0.095, 0.135)) - 1.0) * 0.095;              // dot eyes
+    }
+    float2 w = float2(m.x - 0.095, p.y - 0.385);                             // little "w" mouth
+    d = min(d, (w.y > 0.0 ? abs(length(w) - 0.095) : length(float2(abs(w.x) - 0.095, w.y))) - lw * 0.85);
+    d = min(d, seg_dist(m, float2(0.72, 0.24), float2(1.02, 0.17)) - lw * 0.7); // whiskers
+    d = min(d, seg_dist(m, float2(0.72, 0.36), float2(1.01, 0.39)) - lw * 0.7);
+    if (stripes > 0.5) {
+        d = min(d, seg_dist(p, float2(0.0, -0.42), float2(0.0, -0.22)) - lw * 1.1);
+        d = min(d, seg_dist(m, float2(0.17, -0.40), float2(0.15, -0.27)) - lw * 1.1);
+    }
+    c = lerp(c, ink, 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d));
+    if (face != 2 && !arc_eye) { // eye sparkle, same side on both eyes
+        float2 g = float2(p.x - (p.x > 0.0 ? 0.37 : -0.37) + 0.03, p.y - 0.085);
+        c = lerp(c, float3(1.0, 1.0, 1.0), 1.0 - smoothstep(-aa * 0.5, aa * 0.5, length(g) - 0.035));
+    }
+    float2 n = (p - float2(0.0, 0.335)) / float2(0.062, 0.042);
+    c = lerp(c, pink, 1.0 - smoothstep(0.6, 1.3, length(n)));                // nose
+    return float4(c, cov);
+}
+
+float particle_radius_px(float grain, float plane, out float focus_out, out float energy_out)
+{
+    float subj = max(subject_plane_scale, 0.5);
+    float nearness = saturate((subj - plane) / max(subj - 0.45, 0.05));
+    float farness = saturate((plane - subj) / max(1.15 - subj, 0.05));
+    float depth = saturate(particle_depth_scale);
+    bool sprite = (particle_shape == 8);
+    float grow = sprite ? 0.0 : 1.3 * nearness * nearness;
+    float proj = lerp(1.0, 0.85 / max(plane, 0.45) * (1.0 + grow) * (1.0 - 0.25 * farness), depth);
     float gs = lerp(1.0, 0.42 + 1.25 * grain * grain, particle_size_variation);
     float grain_r = max(1.0, particle_size * gs * proj);
-    float defocus = particle_softness * 2.2 * abs(1.0 / max(plane, 0.45) - 1.0 / max(subject_plane_scale, 0.45));
+    // Lens blur, focused on the Subject. Rain is already motion-blurred, so it gets far less.
+    float defocus = particle_softness * (11.0 * nearness * nearness + 2.0 * farness);
+    if (particle_shape == 4)
+        defocus *= 0.12;
+    if (sprite)
+        defocus = 0.0;
     float r = sqrt(grain_r * grain_r + defocus * defocus);
     focus_out = saturate((grain_r * grain_r) / max(r * r, 1e-4));
+    // Blurred light spreads thinner; distant particles fade into the room.
+    energy_out = lerp(1.0, sqrt(focus_out), 0.9) * lerp(1.0, 1.0 - 0.5 * farness, depth);
+    if (particle_shape == 12)
+        energy_out = 1.0; // stickers stay solid at any distance
     return min(r, 96.0);
+}
+
+// Six-armed ice crystal; "var" picks how far the branches reach
+float sd_snow_crystal(float2 p, float var)
+{
+    float s = 1.04719755;
+    float ang = dot(p, p) > 1e-6 ? atan2(p.y, p.x) : 0.0;
+    ang = abs(frac(ang / s + 0.5) - 0.5) * s;
+    float2 q = length(p) * float2(cos(ang), sin(ang));
+    float d = max(q.y - 0.055, q.x - 0.95);
+    d = min(d, q.x - lerp(0.14, 0.30, var));
+    float2 dir = float2(0.5, 0.8660254);
+    for (int i = 0; i < 2; ++i) {
+        float2 b = q - float2(0.40 + 0.27 * (float)i, 0.0);
+        float along = dot(b, dir);
+        float len = lerp(0.18, 0.40, var) * (1.0 - 0.35 * (float)i);
+        d = min(d, max(abs(dot(b, float2(-dir.y, dir.x))) - 0.05, max(-along, along - len)));
+    }
+    return d;
 }
 
 // Analytical 2D Heart SDF (Inigo Quilez, MIT)
@@ -167,8 +300,15 @@ ParticlePixel VSParticle(ParticleVertIn v)
     float spin = v.state.w;
 
     float focus = 1.0;
-    float rad = particle_radius_px(grain, plane, focus);
-    float pad = (particle_shape == 6 || particle_shape == 7 || particle_shape == 3) ? 1.85 : 1.45;
+    float energy = 1.0;
+    float rad = particle_radius_px(grain, plane, focus, energy);
+    if (particle_shape == 12) {
+        // Stickers pop in with a little overshoot and shrink away, instead of fading like ghosts
+        float show = saturate(op / 0.7);
+        rad *= show * (1.0 + 0.7 * show * (1.0 - show));
+        op = step(0.02, show);
+    }
+    float pad = particle_pad();
     float2 local;
     float streak_ratio = 0.0;
 
@@ -182,13 +322,26 @@ ParticlePixel VSParticle(ParticleVertIn v)
         local = center + side * off.x + axis * off.y;
         o.shape = off / max(rad, 0.01);
         streak_ratio = slen / max(rad, 0.01);
+    } else if (particle_shape == 9) {
+        // Embers stretch along their path while hot, then tumble as they cool
+        float speed = length(vel);
+        float heat_v = v.extra.y;
+        float2 axis = (speed > 0.01) ? (vel / speed) : float2(0.0, -1.0);
+        float wob = (1.0 - heat_v) * sin(spin) * 0.9;
+        axis = float2(axis.x * cos(wob) - axis.y * sin(wob), axis.x * sin(wob) + axis.y * cos(wob));
+        float2 side = float2(axis.y, -axis.x);
+        float stretch = 1.0 + clamp(speed / 150.0, 0.0, 1.2) * heat_v * focus;
+        float2 c = v.pos.xy * rad * pad;
+        local = center + side * c.x * lerp(1.0, 0.72, heat_v * focus) + axis * c.y * stretch;
+        o.shape = v.pos.xy * pad;
     } else {
         float2 c = v.pos.xy * rad * pad;
         if (particle_shape == 2) {
             c.x *= (0.45 + 0.55 * abs(bank));
         }
         float sn, cs;
-        sincos(spin, sn, cs);
+        // Bubbles keep their reflections towards the light; cats rock gently and never hang upside down
+        sincos((particle_shape == 11) ? 0.0 : ((particle_shape == 12) ? sin(spin) * 0.38 : spin), sn, cs);
         float2 rot = float2(cs * c.x - sn * c.y, sn * c.x + cs * c.y);
         local = center + rot;
         o.shape = v.pos.xy * pad;
@@ -200,7 +353,7 @@ ParticlePixel VSParticle(ParticleVertIn v)
                      center.y < particle_crop.y - 160.0 || center.y > particle_crop.w + 160.0);
     o.pos = clip_out ? float4(0.0, 0.0, 0.0, 1.0) : mul(world, ViewProj);
     o.scene_uv = world.xy / max(canvas_size, float2(1.0, 1.0));
-    o.metrics = float4(plane, focus, grain, op);
+    o.metrics = float4(plane, focus, grain, op * energy);
     o.state = float4(pulse, bank, v.extra.y, v.extra.x);
     o.extra = float4(v.extra.z, v.extra.w, rad, streak_ratio);
     return o;
@@ -239,7 +392,7 @@ float4 PSParticle(ParticlePixel v) : TARGET
         cov = exp2(-r2 * lerp(1.2, 2.1, focus));
     } else if (particle_shape == 1) {
         float ang = r2 > 1e-6 ? atan2(p.y, p.x) : 0.0;
-        float sides = lerp(5.0, 8.0, v.extra.y);
+        float sides = floor(lerp(5.0, 8.0, v.extra.y) + 0.5); // whole lobes: no seam at +/-180 deg
         float poly = cos(ang * sides) * 0.14;
         cov = (1.0 - smoothstep(0.68 + poly, 1.02 + poly, r)) * exp2(-r2 * 0.45);
     } else if (particle_shape == 2) {
@@ -258,13 +411,28 @@ float4 PSParticle(ParticlePixel v) : TARGET
         float end = max(abs(p.y) - v.extra.w, 0.0);
         float d2 = p.x * p.x + end * end;
         cov = exp2(-2.1 * d2) * (1.0 - smoothstep(1.0, 1.45, sqrt(d2)));
+        // A falling drop smears: it fades in along its tail and thins out, instead of being a solid rod
+        float along = saturate((p.y + v.extra.w + 1.0) / max(2.0 * v.extra.w + 2.0, 0.01));
+        float smear = smoothstep(0.0, 0.6, along) * (1.0 - smoothstep(0.66, 1.0, along));
+        float slim = 1.2 + 3.0 * (1.0 - smoothstep(0.0, 0.7, along));
+        cov *= smear * exp2(-slim * p.x * p.x) * lerp(0.55, 1.0, focus);
+        // Clear water: the edges catch light, the middle is see-through
+        cov *= 0.62 + 0.38 * smoothstep(0.15, 0.7, abs(p.x));
         halo = exp2(-8.0 * (p.x - 0.25) * (p.x - 0.25)) * cov * 0.45 * rain_shimmer;
     } else if (particle_shape == 5) {
         float ang = r2 > 1e-6 ? atan2(p.y, p.x) : 0.0;
-        float ripple = 0.84 + 0.16 * cos(ang * 6.0 + grain * 6.28318);
+        // Ripple fades out at the centre, where the angle is undefined
+        float ripple = 1.0 - 0.16 * (1.0 - cos(ang * 6.0 + grain * 6.28318)) * smoothstep(0.1, 0.8, r);
         cov = saturate((exp2(-dot(p, p) * 2.0) * 0.85 + exp2(-dot(p - float2(0.3, -0.2), p - float2(0.3, -0.2)) * 4.2) * 0.45) * ripple);
+        // Big enough and in focus: draw a real crystal instead of a clump
+        float crystal = smoothstep(6.5, 11.0, v.extra.z) * smoothstep(0.35, 0.75, focus);
+        if (crystal > 0.001) {
+            float aa = clamp(1.2 / max(v.extra.z, 1.0), 0.02, 0.16);
+            float flake = 1.0 - smoothstep(-aa * 0.4, aa, sd_snow_crystal(p, v.extra.y));
+            cov = lerp(cov, flake + exp2(-r2 * 3.5) * 0.18, crystal);
+        }
     } else if (particle_shape == 6) {
-        float sd = sd_heart(p * 0.88 + float2(0.0, 0.48));
+        float sd = sd_heart(p * 0.88 - float2(0.0, 0.48));
         float fth = lerp(0.32, 0.05, focus);
         cov = 1.0 - smoothstep(-fth, fth, sd);
         halo = exp2(-max(sd, 0.0) * 3.4) * 0.45;
@@ -281,27 +449,67 @@ float4 PSParticle(ParticlePixel v) : TARGET
         float2 tuv = saturate(p * 0.5 + 0.5);
         float2 atlas_uv = (float2(col, row) + tuv * 0.96 + 0.02) * 0.25;
         float4 sp = sprite_atlas_tex.SampleLevel(linear_clamp, atlas_uv, 0.0);
-        cov = sp.a;
+        cov = (max(abs(p.x), abs(p.y)) <= 1.0) ? sp.a : 0.0;
         if (symbol_style == 0)
             custom_rgb = sp.rgb / max(sp.a, 1e-4);
         else
             halo = exp2(-r2 * 1.1) * cov * 0.35;
     } else if (particle_shape == 9) {
-        // 4 procedural fractured cinder silhouettes
+        // Fractured cinder: a ragged chip whose edge burns brighter than its body, inside its own glow
         float v1 = v.extra.y;
-        float2 q = p;
-        q.x += sin(q.y * 4.5 + v1 * 9.0) * 0.14;
-        float cut = max(abs(q.x) - lerp(0.32, 0.62, v1), abs(q.y) - 0.85);
-        float bite = -dot(q, float2(0.7, 0.7)) - lerp(0.35, 0.6, frac(v1 * 5.7));
-        float sd = max(cut, bite);
-        cov = 1.0 - smoothstep(-0.08, lerp(0.28, 0.07, focus), sd);
-        core_hot = exp2(-dot(q, q) * 4.2) * v.state.z;
+        float ang = r2 > 1e-6 ? atan2(p.y, p.x) : 0.0;
+        float chip = 0.44 + 0.10 * sin(ang * 2.0 + v1 * 17.0) + 0.045 * sin(ang * 5.0 + v1 * 41.0) * smoothstep(0.05, 0.3, r);
+        float body = 1.0 - smoothstep(chip - 0.05, chip + lerp(0.34, 0.12, focus), r);
+        float hot = v.state.z;
+        cov = body;
+        core_hot = body * (0.35 + 0.65 * exp2(-r2 * 9.0)) * hot;
+        halo = exp2(-r2 * 3.2) * 0.34 * hot;
     } else if (particle_shape == 10) {
         // Bokeh aperture disc with bright rim
         float disc = 1.0 - smoothstep(0.72, 1.05, r);
         float rim = exp2(-pow((r - 0.76) / 0.16, 2.0)) * 0.45;
         cov = disc * (0.62 + rim);
         halo = exp2(-r2 * 1.2) * 0.22;
+    } else if (particle_shape == 11) {
+        // Air bubble: clear in the middle, bright where the wall turns edge-on, two reflections
+        float wob = 1.0 + 0.045 * sin(v.scene_uv.y * 46.0 + grain * 20.0);
+        float2 q = p * float2(wob, 2.0 - wob);
+        float d = length(q);
+        float soft = lerp(0.30, 0.07, focus);
+        float inside = 1.0 - smoothstep(0.92 - soft * 0.5, 0.92 + soft * 0.5, d);
+        float wall = pow(saturate(d / 0.92), 5.0) * inside;
+        float2 g1 = q - float2(-0.34, -0.40);
+        float2 g2 = q - float2(0.36, 0.42);
+        float glint = exp2(-dot(g1, g1) * lerp(14.0, 55.0, focus)) * 1.5
+                    + exp2(-dot(g2, g2) * lerp(10.0, 26.0, focus)) * 0.42;
+        // Light enters from above, so the lower inside wall glows
+        float belly = inside * saturate(d) * smoothstep(-0.2, 0.9, q.y) * 0.30;
+        cov = saturate(wall * lerp(0.45, 0.80, saturate(0.5 - q.y * 0.6)) + belly + 0.05 * inside);
+        core_hot = glint * inside * 0.45;
+        halo = glint * inside;
+    } else if (particle_shape == 12) {
+        float4 cat = cat_sticker(p, dec_srgb(particle_color), v.extra.y, frac(grain * 7.31), v.extra.z,
+                                 0.5 * (1.0 - focus));
+        cov = cat.a;
+        custom_rgb = cat.rgb;
+    }
+
+    // Far out of focus, every shape becomes the lens's soft disc
+    if (particle_shape != 3 && particle_shape != 4 && particle_shape != 8 && particle_shape != 10 && particle_shape < 11) {
+        float blur = 1.0 - smoothstep(0.08, 0.5, focus);
+        float disc = (1.0 - smoothstep(0.55, 1.05, r)) * 0.9;
+        cov = lerp(cov, disc, blur);
+        halo *= 1.0 - blur;
+        core_hot = lerp(core_hot, disc * 0.25 * v.state.z, blur);
+    }
+
+    // Soft tails must reach zero before the quad ends, or they show as a faint square
+    if (particle_shape == 0 || particle_shape == 3 || particle_shape == 5 ||
+        particle_shape == 6 || particle_shape == 7 || particle_shape == 9 || particle_shape == 10) {
+        float tail = 1.0 - smoothstep(particle_pad() * 0.6, particle_pad() * 0.98, r);
+        halo *= tail;
+        if (particle_shape != 6 && particle_shape != 7)
+            cov *= tail;
     }
 
     if (cov <= 0.002 && halo <= 0.002)
@@ -321,11 +529,13 @@ float4 PSParticle(ParticlePixel v) : TARGET
     float pulse = v.state.x;
     float heat = v.state.z;
     float3 base_col = is_custom && symbol_style == 0 ? dec_srgb(custom_rgb) * dec_srgb(particle_color) : dec_srgb(particle_color);
+    if (particle_shape == 12)
+        base_col = custom_rgb;
     if (particle_cool_to_ash != 0) {
-        base_col = lerp(dec_srgb(particle_end_color), base_col, heat * heat);
+        base_col = lerp(dec_srgb(particle_end_color), base_col, smoothstep(0.0, 0.45, heat));
     }
     if (particle_shape == 4 && rain_sheen > 0.01) {
-        float3 nb = scene_tex.SampleLevel(linear_clamp, v.scene_uv, 0.0).rgb;
+        float3 nb = dec_scene(scene_tex.SampleLevel(linear_clamp, v.scene_uv, 0.0).rgb);
         base_col = lerp(base_col, 0.15 + nb * 0.85, rain_sheen * 0.55);
     }
 
@@ -338,11 +548,15 @@ float4 PSParticle(ParticlePixel v) : TARGET
     }
 
     float beat = 1.0 + max(audio_boost - 1.0, 0.0) * audio_pulse;
-    float emit_w = particle_emission * beat * pulse * (particle_cool_glow != 0 ? (heat * heat) : 1.0);
+    float emit_w = particle_emission * beat * pulse * (particle_cool_glow != 0 ? heat : 1.0);
     float3 body_rgb = base_col * light_gain * (particle_body * cov);
-    float3 emit_rgb = base_col * ((cov * 0.45 + halo + core_hot * 3.0) * emit_w);
-    float a = saturate((cov * max(particle_body, 0.25) + halo * emit_w * 0.5) * op * vis);
-    return float4((body_rgb + emit_rgb) * op * vis, a);
+    float3 hot_tone = (particle_shape == 11) ? float3(1.0, 1.0, 1.0) : float3(1.0, 0.72, 0.34);
+    float3 hot_col = lerp(base_col, hot_tone, saturate(core_hot * 1.2));
+    float3 emit_rgb = (base_col * (cov * 0.45 + halo) + hot_col * core_hot * 3.0) * emit_w;
+    float ash = (particle_cool_to_ash != 0) ? lerp(0.3, 1.0, saturate(heat * 2.0)) : 1.0;
+    body_rgb *= ash;
+    float a = saturate((cov * max(particle_body, 0.25) * ash + halo * emit_w * 0.5) * op * vis);
+    return finish_premul((body_rgb + emit_rgb) * op * vis, a);
 }
 
 // -------------------------------------------------------------------------
@@ -390,7 +604,7 @@ float4 PSSplash(SplashPixel v) : TARGET
     }
     float3 col = dec_srgb(particle_color) * (light_active != 0 ? (0.8 + light_energy * 0.6) : 1.0);
     float a = saturate(spray * str * particle_opacity);
-    return float4(col * a, a);
+    return finish_premul(col * a, a);
 }
 
 // -------------------------------------------------------------------------

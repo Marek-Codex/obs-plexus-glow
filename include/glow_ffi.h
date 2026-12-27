@@ -61,7 +61,7 @@ enum {
     GLOW_SCREEN_GLOW       = 3,
 };
 
-/* Atmosphere modes (10 presets) */
+/* Atmosphere modes (11 presets) */
 enum {
     GLOW_ATMO_DUST       = 0,
     GLOW_ATMO_FIREFLIES  = 1,
@@ -73,9 +73,10 @@ enum {
     GLOW_ATMO_STARS      = 7,
     GLOW_ATMO_BOKEH      = 8,
     GLOW_ATMO_CUSTOM     = 9,
+    GLOW_ATMO_CATS       = 10,
 };
 
-/* Particle shapes (11 shapes) */
+/* Particle shapes (13 shapes) */
 enum {
     GLOW_SHAPE_SOFT_DOT     = 0,
     GLOW_SHAPE_DUST_GRAIN   = 1,
@@ -88,6 +89,8 @@ enum {
     GLOW_SHAPE_CUSTOM       = 8,
     GLOW_SHAPE_EMBER_CINDER = 9,
     GLOW_SHAPE_BOKEH_DISC   = 10,
+    GLOW_SHAPE_AIR_BUBBLE   = 11,
+    GLOW_SHAPE_CAT_HEAD     = 12,
 };
 
 /* Motion styles */
@@ -147,6 +150,16 @@ typedef struct GlowToneUniforms {
 } GlowToneUniforms;
 
 void glow_build_tone_uniforms(const GlowToneInput *input, GlowToneUniforms *out);
+
+/* One moment of the storm clock shared by the Lightning light behavior and drawn bolts. */
+typedef struct GlowLightningStrike {
+    float pulse;
+    float channel;
+    float seed;
+    float roll;
+} GlowLightningStrike;
+
+void glow_lightning_strike(double time_sec, float speed, float phase, GlowLightningStrike *out);
 void glow_oklab_lerp_rgba(const float a[4], const float b[4], float t, float out[4]);
 void glow_kelvin_to_srgb(float kelvin, float tint_gm, float out_rgb[3]);
 
@@ -387,7 +400,7 @@ typedef struct GlowParticleSettings {
     float    pulse;
 
     /* Placement & Depth */
-    int32_t  area_mode;          /* 0=SpawnBox, 1=ClipBox */
+    int32_t  area_mode;          /* 0=FullScene, 1=SpawnBox, 2=ClipBox */
     float    area_x0, area_y0, area_x1, area_y1; /* in 1920x1080 ref space */
     float    area_concentration;
     float    area_feather;
@@ -464,7 +477,7 @@ void                glow_particles_save_link(const GlowParticleSystem *sys, cons
 bool                glow_particles_load_link(GlowParticleSystem *sys, const char *link_name);
 
 /* =========================================================================
- * Presets (10 Compositor, 8 Light, 10 Atmosphere Modes)
+ * Presets (10 Compositor, 8 Light, 11 Atmosphere Modes)
  * ========================================================================= */
 
 typedef struct GlowCompositorPresetOut {

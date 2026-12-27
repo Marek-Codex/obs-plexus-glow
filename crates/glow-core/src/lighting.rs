@@ -128,6 +128,52 @@ pub struct SpotlightUniforms {
     pub rays_fading: f32,
 }
 
+/// One moment of a thunderstorm. The Lightning light behavior and the drawn bolts share it, so a
+/// bolt always appears exactly when the room flashes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LightningStrike {
+    /// Flash brightness, 0..1.
+    pub pulse: f32,
+    /// Bolt visibility, 0..1: follows the flash, then lingers briefly as it cools.
+    pub channel: f32,
+    /// Changes with every strike; picks the bolt's shape.
+    pub seed: f32,
+    /// Random 0..1 per strike; compare with a frequency to decide if this one shows a bolt.
+    pub roll: f32,
+}
+
+pub fn lightning_strike(time_sec: f64, speed: f32, phase: f32) -> LightningStrike {
+    let hash = |x: f32| -> f32 { (x * 12.9898).sin().mul_add(43_758.547, 0.0).fract().abs() };
+    let speed = speed.clamp(0.05, 5.0);
+    // Two strokes per bucket: 1.1 buckets/s is the most that stays within 3 flashes/s.
+    // Faster speeds make more buckets strike instead of striking more often.
+    let clock = time_sec * (1.1 * speed).min(1.1) as f64 + (phase * 0.1) as f64;
+    let bucket_d = clock.floor();
+    let local = (clock - bucket_d) as f32;
+    let bucket = (bucket_d.rem_euclid(4096.0)) as f32;
+    let storm = hash(bucket * 3.17 + phase);
+    let mut out = LightningStrike {
+        seed: bucket,
+        roll: hash(bucket * 7.31 + phase + 0.5),
+        ..LightningStrike::default()
+    };
+    if storm > 0.45 / speed.max(1.0) {
+        if local < 0.28 {
+            let f1 = (1.0 - (local / 0.09).min(1.0)).powi(2);
+            let f2 = if local > 0.13 {
+                (1.0 - ((local - 0.13) / 0.12).min(1.0)).powi(2) * 0.75
+            } else {
+                0.0
+            };
+            out.pulse = (f1 + f2).clamp(0.0, 1.0);
+        }
+        let cooling = 0.45 * (1.0 - (local / 0.5).min(1.0)).powi(2);
+        out.channel = out.pulse.max(cooling);
+    }
+    out
+}
+
 pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
     let mode = input.light_mode.clamp(0, 7);
     let gobo_mode = match mode {
@@ -158,6 +204,13 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
         let t = (input.time_sec * input.behavior_speed.clamp(0.05, 5.0) as f64) as f32
             + input.behavior_phase * 0.1;
         let tau = std::f32::consts::TAU;
+        let speed = input.behavior_speed.clamp(0.05, 5.0);
+        // Photosensitivity guard: flashing behaviors run on rate-capped clocks so they never
+        // exceed 3 flashes per second (WCAG 2.3.1), whatever the speed slider says.
+        let capped_clock = |rate_hz: f32, max_hz: f32| -> f64 {
+            input.time_sec * (rate_hz * speed).min(max_hz) as f64
+                + (input.behavior_phase * 0.1) as f64
+        };
         let hash = |x: f32| -> f32 { (x * 12.9898).sin().mul_add(43_758.547, 0.0).fract().abs() };
         let lerp_c = |a: [f32; 3], b: [f32; 3], w: f32| -> [f32; 3] {
             let k = w.clamp(0.0, 1.0);
@@ -169,6 +222,7 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
         };
         match input.behavior_mode {
             LIGHT_BEHAVIOR_CANDLE => {
+                let t = capped_clock(1.0, 1.0) as f32;
                 let flick = 0.55 * (t * 7.3).sin()
                     + 0.30 * (t * 17.9 + 1.1).sin()
                     + 0.15 * (t * 29.3 + 2.4).sin();
@@ -180,12 +234,15 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
                 light_color = lerp_c(light_color, [1.0, 0.58, 0.22], 0.35 * b_amt);
             }
             LIGHT_BEHAVIOR_FAULTY_NEON => {
-                let step = (t * 14.0).floor();
-                let drop = hash(step + input.behavior_phase);
-                let buzz = 0.90 + 0.10 * (t * 48.0).sin();
-                let gain = if drop < 0.16 {
+                // At most one dropout per slot, always at the slot start, so dips stay spaced.
+                let clock = capped_clock(2.2, 2.8);
+                let slot = clock.floor();
+                let local = (clock - slot) as f32;
+                let drop = hash((slot % 4096.0) as f32 + input.behavior_phase);
+                let buzz = 0.98 + 0.02 * (t * 48.0).sin();
+                let gain = if drop < 0.30 && local < 0.18 + drop {
                     0.12
-                } else if drop < 0.28 {
+                } else if (0.30..0.50).contains(&drop) && local < 0.22 {
                     0.55
                 } else {
                     buzz
@@ -193,33 +250,20 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
                 opacity *= 1.0 + (gain - 1.0) * b_amt;
             }
             LIGHT_BEHAVIOR_LIGHTNING => {
-                let bucket = (t * 1.1).floor();
-                let local = t * 1.1 - bucket;
-                let storm = hash(bucket * 3.17 + input.behavior_phase);
-                let pulse = if storm > 0.45 && local < 0.28 {
-                    let f1 = (1.0 - (local / 0.09).min(1.0)).powi(2);
-                    let f2 = if local > 0.13 {
-                        (1.0 - ((local - 0.13) / 0.12).min(1.0)).powi(2) * 0.75
-                    } else {
-                        0.0
-                    };
-                    (f1 + f2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let pulse =
+                    lightning_strike(input.time_sec, input.behavior_speed, input.behavior_phase)
+                        .pulse;
                 opacity *= 1.0 - b_amt + b_amt * (0.08 + pulse * 0.92);
                 brightness_ev = (brightness_ev + pulse * 0.9 * b_amt).clamp(0.0, 2.5);
                 light_color = lerp_c(light_color, [0.80, 0.90, 1.0], pulse * 0.65 * b_amt);
             }
             LIGHT_BEHAVIOR_POLICE => {
-                let cyc = (t * 2.4).fract();
+                // Red/blue beacon sweep: two soft pulses per cycle, capped at 1.4 cycles/s.
+                let clock = capped_clock(1.1, 1.4);
+                let cyc = (clock - clock.floor()) as f32;
                 let is_red = cyc < 0.5;
-                let sub = (cyc * 4.0).fract();
-                let strobe = if sub < 0.35 || (sub > 0.5 && sub < 0.85) {
-                    1.0
-                } else {
-                    0.2
-                };
+                let sub = (cyc * 2.0).fract();
+                let beacon = (sub * std::f32::consts::PI).sin().max(0.0).sqrt();
                 let target_col = if is_red {
                     [1.0, 0.10, 0.14]
                 } else {
@@ -227,7 +271,7 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
                 };
                 light_color = lerp_c(light_color, target_col, b_amt);
                 edge_color = lerp_c(edge_color, target_col, b_amt);
-                opacity *= 1.0 - b_amt * 0.8 * (1.0 - strobe);
+                opacity *= 1.0 - b_amt * 0.8 * (1.0 - beacon);
                 cx += (if is_red { -0.06 } else { 0.06 }) * b_amt;
             }
             LIGHT_BEHAVIOR_BREATHING => {
@@ -237,9 +281,11 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
                 wash_int *= 1.0 + (gain - 1.0) * b_amt;
             }
             LIGHT_BEHAVIOR_TELEVISION => {
-                let cut = (t * 2.2).floor();
+                let clock = capped_clock(2.2, 4.0);
+                let cut_d = clock.floor();
+                let blend = (clock - cut_d) as f32;
+                let cut = (cut_d % 4096.0) as f32;
                 let next_cut = cut + 1.0;
-                let blend = (t * 2.2 - cut).clamp(0.0, 1.0);
                 let palette = [
                     [0.45, 0.72, 1.0],
                     [1.0, 0.65, 0.42],
@@ -468,7 +514,8 @@ pub fn plan_kawase(base_w: u32, base_h: u32, spread_radius: f32) -> KawasePlan {
     let mut raw = [0.0f32; 4];
     let mut sum = 0.0f32;
     for (i, slot) in raw.iter_mut().enumerate().take(levels) {
-        let weight = (r - (i as f32) * 0.65).clamp(0.15, 2.5);
+        // Wider spread shifts light into the coarser (wider) levels; total energy stays 1.
+        let weight = (0.55 + 0.2 * r).powi(i as i32);
         *slot = weight;
         sum += weight;
     }
@@ -701,6 +748,144 @@ mod tests {
             assert!(u.position_uv[0].is_finite() && u.position_uv[1].is_finite());
             assert!(u.light_opacity.is_finite() && u.brightness_ev.is_finite());
             assert!(u.light_color_lin.iter().all(|c| c.is_finite()));
+        }
+    }
+
+    /// Counts flashes (pairs of opposing luminance swings of at least 10% of peak) and returns
+    /// the most that fall inside any one-second window.
+    fn max_flashes_per_second(lum: &[f32], fps: usize) -> usize {
+        let peak = lum.iter().cloned().fold(1e-6f32, f32::max);
+        let mut swings: Vec<usize> = Vec::new();
+        let (mut lo, mut hi, mut dir) = (lum[0], lum[0], 0i32);
+        for (i, &v) in lum.iter().enumerate() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            if dir <= 0 && v - lo >= 0.1 * peak {
+                dir = 1;
+                hi = v;
+                swings.push(i);
+            } else if dir >= 0 && hi - v >= 0.1 * peak {
+                dir = -1;
+                lo = v;
+                swings.push(i);
+            }
+            if dir > 0 {
+                lo = hi;
+            } else if dir < 0 {
+                hi = lo;
+            }
+        }
+        // Two opposing swings make one flash.
+        let mut worst = 0;
+        for (k, &start) in swings.iter().enumerate() {
+            let n = swings[k..].iter().take_while(|&&j| j < start + fps).count();
+            worst = worst.max(n / 2);
+        }
+        worst
+    }
+
+    #[test]
+    fn no_light_behavior_exceeds_three_flashes_per_second() {
+        const FPS: usize = 240;
+        // The counter itself must flag a 19 Hz strobe.
+        let strobe: Vec<f32> = (0..FPS * 2)
+            .map(|i| {
+                if (i as f32 / FPS as f32 * 19.0).fract() < 0.5 {
+                    1.0
+                } else {
+                    0.2
+                }
+            })
+            .collect();
+        assert!(max_flashes_per_second(&strobe, FPS) >= 18);
+
+        for mode in 1..=9 {
+            for speed in [0.5f32, 1.0, 1.5, 2.5, 5.0] {
+                let lum: Vec<f32> = (0..FPS * 60)
+                    .map(|i| {
+                        let u = build_spotlight_uniforms(&SpotlightInput {
+                            behavior_mode: mode,
+                            behavior_speed: speed,
+                            behavior_amount: 1.0,
+                            brightness_ev: 1.0,
+                            time_sec: i as f64 / FPS as f64,
+                            ..test_input()
+                        });
+                        let c = u.light_color_lin;
+                        (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
+                            * u.light_opacity
+                            * u.brightness_ev.exp2()
+                    })
+                    .collect();
+                let n = max_flashes_per_second(&lum, FPS);
+                assert!(n <= 3, "behavior {mode} at speed {speed}: {n} flashes/s");
+            }
+        }
+    }
+
+    #[test]
+    fn lightning_bolts_stay_flash_safe_and_in_step_with_the_light() {
+        const FPS: usize = 240;
+        for speed in [0.5f32, 1.0, 2.5, 5.0] {
+            let strikes: Vec<LightningStrike> = (0..FPS * 60)
+                .map(|i| lightning_strike(i as f64 / FPS as f64, speed, 0.0))
+                .collect();
+            let lum: Vec<f32> = strikes.iter().map(|s| s.pulse + s.channel).collect();
+            assert!(lum.iter().any(|&v| v > 1.0), "speed {speed} never strikes");
+            let n = max_flashes_per_second(&lum, FPS);
+            assert!(n <= 3, "bolts at speed {speed}: {n} flashes/s");
+            assert!(strikes.iter().all(|s| s.channel >= s.pulse));
+        }
+    }
+
+    fn test_input() -> SpotlightInput {
+        SpotlightInput {
+            light_mode: LIGHT_SPOTLIGHT,
+            canvas_w: 1920.0,
+            canvas_h: 1080.0,
+            center_x_uv: 0.5,
+            center_y_uv: 0.35,
+            radius_norm: 0.55,
+            direction_deg: 20.0,
+            tilt_deg: 30.0,
+            softness: 0.35,
+            falloff: 0.25,
+            brightness_ev: 0.6,
+            darkness: 1.5,
+            opacity: 1.0,
+            surface_lighting: true,
+            wash_intensity: 0.4,
+            wash_blend: 1,
+            coverage_full: 0.0,
+            light_color: [1.0, 0.95, 0.85],
+            edge_color: [1.0, 0.4, 0.2],
+            leaf_shadow_color: [0.5, 0.6, 0.8],
+            leaf_tint: [0.5, 0.75, 0.5],
+            subject_depth: 0.4,
+            shadow_amount: 0.0,
+            shadow_follow: true,
+            shadow_scale: 1.0,
+            shadow_distance: 0.04,
+            shadow_angle_deg: 135.0,
+            shadow_softness: 0.3,
+            gobo_scale: 1.0,
+            gobo_amount: 0.8,
+            slat_count: 10.0,
+            slat_open: 0.45,
+            slat_fan: 0.2,
+            caustic_speed: 1.0,
+            rays_amount: 0.5,
+            rays_width: 0.35,
+            rays_detail: 0.8,
+            rays_speed: 0.2,
+            rays_drift: 0.3,
+            rays_opposing: 0.5,
+            rays_fading: 0.3,
+            behavior_mode: 0,
+            behavior_speed: 1.0,
+            behavior_amount: 1.0,
+            behavior_phase: 0.0,
+            time_sec: 0.0,
         }
     }
 }

@@ -90,6 +90,7 @@ void collect_items_recursive(obs_scene_t *scene,
 bool render_item_to_scratch(const PlannedItem &pi,
                             gs_texrender_t *&scratch_rt,
                             enum gs_color_format fmt,
+                            enum gs_color_space space,
                             uint32_t &out_w,
                             uint32_t &out_h)
 {
@@ -102,7 +103,7 @@ bool render_item_to_scratch(const PlannedItem &pi,
     if (!tr)
         return false;
     gs_texrender_reset(tr);
-    if (!gs_texrender_begin(tr, sw, sh))
+    if (!gs_texrender_begin_with_color_space(tr, sw, sh, space))
         return false;
 
     ActiveRenderGuard guard(pi.source);
@@ -159,6 +160,7 @@ bool capture_scene_layers(const ScenePlan &plan,
                           uint32_t canvas_w,
                           uint32_t canvas_h,
                           enum gs_color_format fmt,
+                          enum gs_color_space space,
                           bool rim_ignore_borders,
                           float rim_reach_x,
                           float rim_reach_y,
@@ -225,7 +227,7 @@ bool capture_scene_layers(const ScenePlan &plan,
     auto prep_one = [&](const PlannedItem &pi, std::vector<PrepItem> &dst) {
         gs_texrender_t *&slot = item_scratch_pool[pool_idx++];
         uint32_t sw = 0, sh = 0;
-        if (!render_item_to_scratch(pi, slot, fmt, sw, sh))
+        if (!render_item_to_scratch(pi, slot, fmt, space, sw, sh))
             return;
         gs_texture_t *tex = gs_texrender_get_texture(slot);
         if (!tex)
@@ -267,6 +269,26 @@ bool capture_scene_layers(const ScenePlan &plan,
     const gs_cull_mode prev_cull = gs_get_cull_mode();
     gs_set_cull_mode(GS_NEITHER);
 
+    auto draw_item_list = [&](const std::vector<PrepItem> &list) {
+        for (const auto &prep : list) {
+            const PlannedItem &pi = *prep.pi;
+            const vec4 crop_rect = {prep.u0, prep.v0, prep.u1, prep.v1};
+            gs_matrix_push();
+            gs_matrix_mul(&pi.world_draw);
+            gs_effect_set_texture(pItemTex, prep.tex);
+            gs_effect_set_vec4(pCropRect, &crop_rect);
+            gs_effect_set_float(pItemExp, pi.policy.exposure_gain);
+            gs_effect_set_float(pItemSat, pi.policy.saturation_gain);
+            gs_effect_set_vec3(pItemTint, &pi.policy.tint);
+            gs_effect_set_float(pItemMatch, pi.policy.color_match_override > 0.0f ? pi.policy.color_match_override : 0.0f);
+            gs_effect_set_int(pUseRef, (use_color_ref && color_ref_tex) ? 1 : 0);
+            gs_effect_set_texture(pColorRef, color_ref_tex ? color_ref_tex : prep.tex);
+            while (gs_effect_loop(comp_fx, "ItemDraw"))
+                gs_draw_quadf(prep.tex, 0, prep.x1 - prep.x0, prep.y1 - prep.y0);
+            gs_matrix_pop();
+        }
+    };
+
     // 2) Single-pass base_rt (all normal items back-to-front)
     gs_texrender_reset(base);
     if (!gs_texrender_begin(base, canvas_w, canvas_h)) {
@@ -279,23 +301,7 @@ bool capture_scene_layers(const ScenePlan &plan,
     gs_enable_blending(true);
     gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-    for (const auto &prep : normal_prep) {
-        const PlannedItem &pi = *prep.pi;
-        const vec4 crop_rect = {prep.u0, prep.v0, prep.u1, prep.v1};
-        gs_matrix_push();
-        gs_matrix_mul(&pi.world_draw);
-        gs_effect_set_texture(pItemTex, prep.tex);
-        gs_effect_set_vec4(pCropRect, &crop_rect);
-        gs_effect_set_float(pItemExp, pi.policy.exposure_gain);
-        gs_effect_set_float(pItemSat, pi.policy.saturation_gain);
-        gs_effect_set_vec3(pItemTint, &pi.policy.tint);
-        gs_effect_set_float(pItemMatch, pi.policy.color_match_override > 0.0f ? pi.policy.color_match_override : 0.0f);
-        gs_effect_set_int(pUseRef, (use_color_ref && color_ref_tex) ? 1 : 0);
-        gs_effect_set_texture(pColorRef, color_ref_tex ? color_ref_tex : prep.tex);
-        while (gs_effect_loop(comp_fx, "ItemDraw"))
-            gs_draw_quadf(prep.tex, 0, prep.x1 - prep.x0, prep.y1 - prep.y0);
-        gs_matrix_pop();
-    }
+    draw_item_list(normal_prep);
     gs_blend_state_pop();
     gs_texrender_end(base);
 
@@ -506,23 +512,7 @@ bool capture_scene_layers(const ScenePlan &plan,
                 gs_enable_blending(true);
                 gs_blend_op(GS_BLEND_OP_ADD);
                 gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-                for (const auto &prep : protected_prep) {
-                    const PlannedItem &pi = *prep.pi;
-                    const vec4 crop_rect = {prep.u0, prep.v0, prep.u1, prep.v1};
-                    gs_matrix_push();
-                    gs_matrix_mul(&pi.world_draw);
-                    gs_effect_set_texture(pItemTex, prep.tex);
-                    gs_effect_set_vec4(pCropRect, &crop_rect);
-                    gs_effect_set_float(pItemExp, pi.policy.exposure_gain);
-                    gs_effect_set_float(pItemSat, pi.policy.saturation_gain);
-                    gs_effect_set_vec3(pItemTint, &pi.policy.tint);
-                    gs_effect_set_float(pItemMatch, pi.policy.color_match_override > 0.0f ? pi.policy.color_match_override : 0.0f);
-                    gs_effect_set_int(pUseRef, (use_color_ref && color_ref_tex) ? 1 : 0);
-                    gs_effect_set_texture(pColorRef, color_ref_tex ? color_ref_tex : prep.tex);
-                    while (gs_effect_loop(comp_fx, "ItemDraw"))
-                        gs_draw_quadf(prep.tex, 0, prep.x1 - prep.x0, prep.y1 - prep.y0);
-                    gs_matrix_pop();
-                }
+                draw_item_list(protected_prep);
                 gs_blend_state_pop();
                 gs_texrender_end(pr);
             }

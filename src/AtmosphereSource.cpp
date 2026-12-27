@@ -19,7 +19,7 @@ namespace {
 
 using namespace plexus::glow;
 
-constexpr const char *kSourceId = "plexus_glow_atmosphere_source";
+constexpr const char *kSourceId = kAtmosphereSourceId;
 constexpr const char *kMode = "atmo_mode";
 constexpr const char *kShape = "shape";
 constexpr const char *kCount = "density";
@@ -343,37 +343,15 @@ void bind_atmo_common(gs_effect_t *fx,
                       gs_texture_t *atlas_tex,
                       float time_sec)
 {
-    auto set_i = [&](const char *n, int v) {
-        if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n))
-            gs_effect_set_int(p, v);
-    };
-    auto set_f = [&](const char *n, float v) {
-        if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n))
-            gs_effect_set_float(p, v);
-    };
-    auto set_v2 = [&](const char *n, float x, float y) {
-        if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n)) {
-            vec2 v = {x, y};
-            gs_effect_set_vec2(p, &v);
-        }
-    };
-    auto set_v3 = [&](const char *n, const float rgb[3]) {
-        if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n)) {
-            vec3 v;
-            vec3_set(&v, rgb[0], rgb[1], rgb[2]);
-            gs_effect_set_vec3(p, &v);
-        }
-    };
+    auto set_i = [&](const char *n, int v) { fx_set_int(fx, n, v); };
+    auto set_f = [&](const char *n, float v) { fx_set_float(fx, n, v); };
+    auto set_v2 = [&](const char *n, float x, float y) { fx_set_vec2(fx, n, x, y); };
+    auto set_v3 = [&](const char *n, const float rgb[3]) { fx_set_vec3(fx, n, rgb); };
     auto set_v4 = [&](const char *n, float x, float y, float z, float w) {
-        if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n)) {
-            vec4 v = {x, y, z, w};
-            gs_effect_set_vec4(p, &v);
-        }
+        const float q[4] = {x, y, z, w};
+        fx_set_vec4(fx, n, q);
     };
-    auto set_tx = [&](const char *n, gs_texture_t *t) {
-        if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n))
-            gs_effect_set_texture(p, t ? t : atlas_tex);
-    };
+    auto set_tx = [&](const char *n, gs_texture_t *t) { fx_set_tex(fx, n, t, atlas_tex); };
 
     matrix4 xf{};
     matrix4_identity(&xf);
@@ -406,6 +384,8 @@ void bind_atmo_common(gs_effect_t *fx,
     set_f("rain_shimmer", s.rain_shimmer);
     set_f("audio_boost", ctx.audio_boost + ctx.audio_flash * 0.6f);
     set_f("audio_pulse", s.audio_pulse);
+    set_i("scene_is_srgb", ctx.scene_is_srgb ? 1 : 0);
+    set_i("encode_output", ctx.encode_output ? 1 : 0);
     set_i("render_depth_guide", s.show_depth_guide ? 1 : 0);
 
     if (ctx.light && ctx.light->present) {
@@ -720,7 +700,10 @@ void trigger_burst_hotkey(void *data, obs_hotkey_id, obs_hotkey_t *, bool presse
     if (!pressed)
         return;
     auto *d = static_cast<AtmoData *>(data);
-    if (d && d->sys)
+    if (!d)
+        return;
+    std::lock_guard<std::mutex> lk(d->mutex);
+    if (d->sys)
         glow_particles_trigger_burst(d->sys);
 }
 
@@ -775,6 +758,7 @@ void atmo_render_standalone(void *data, gs_effect_t *)
     ctx.canvas_w = 1920;
     ctx.canvas_h = 1080;
     ctx.has_subject = false;
+    ctx.encode_output = true;
     draw_atmo_instance(d, ctx, nullptr);
 }
 
@@ -790,43 +774,8 @@ bool atmo_adv_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s)
     return true;
 }
 
-bool atmo_mode_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s)
+void update_atmo_mode_visibility(obs_properties_t *p, obs_data_t *s, int mode)
 {
-    const int mode = static_cast<int>(obs_data_get_int(s, kMode));
-    GlowAtmosphereModeOut m{};
-    if (glow_apply_atmosphere_mode(mode, &m)) {
-        obs_data_set_int(s, kShape, m.shape);
-        obs_data_set_int(s, kCount, m.count);
-        obs_data_set_double(s, kSize, m.size);
-        obs_data_set_double(s, kSizeVar, m.size_variation);
-        obs_data_set_double(s, kOpacity, m.opacity);
-        obs_data_set_double(s, kBodyOpacity, m.body_opacity);
-        obs_data_set_double(s, kEmission, m.emission);
-        obs_data_set_int(s, kColor, argb_to_obs_abgr(m.color_argb));
-        obs_data_set_int(s, kEndColor, argb_to_obs_abgr(m.end_color_argb));
-        obs_data_set_bool(s, kCoolToAsh, m.cool_to_ash);
-        obs_data_set_bool(s, kCoolGlow, m.cool_glow);
-        obs_data_set_bool(s, kBlinkEnabled, m.blink_enabled);
-        obs_data_set_double(s, kBlinkRhythm, m.blink_rhythm);
-        obs_data_set_double(s, kPulse, m.pulse);
-        obs_data_set_int(s, kMotion, m.motion_style);
-        obs_data_set_double(s, kFallSpeed, m.fall_speed);
-        obs_data_set_double(s, kRiseSpeed, m.rise_speed);
-        obs_data_set_double(s, kLiftStrength, m.lift_strength);
-        obs_data_set_double(s, kDrift, m.drift_speed);
-        obs_data_set_double(s, kDirection, m.direction_deg);
-        obs_data_set_double(s, kTurbulence, m.turbulence);
-        obs_data_set_double(s, kSwirlSize, m.swirl_size);
-        obs_data_set_double(s, kWander, m.wander);
-        obs_data_set_double(s, kDepthScale, m.depth_scale);
-        obs_data_set_double(s, kDepthBlur, m.depth_blur);
-        obs_data_set_double(s, kLightResponse, m.light_response);
-        obs_data_set_double(s, kCastLight, m.cast_light);
-        obs_data_set_double(s, kRainLength, m.rain_length);
-        obs_data_set_double(s, kRainSplashes, m.rain_splashes);
-        obs_data_set_double(s, kRainSheen, m.rain_sheen);
-    }
-
     const bool is_custom = (mode == GLOW_ATMO_CUSTOM);
     const bool is_rain = (mode == GLOW_ATMO_RAIN);
     auto show = [&](const char *k, bool v) {
@@ -838,13 +787,23 @@ bool atmo_mode_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s)
     show(kImagePath, is_custom && obs_data_get_int(s, kImageSource) == 0);
     show(kImageFolder, is_custom && obs_data_get_int(s, kImageSource) == 1);
     show("grp_rain", is_rain);
+}
+
+bool atmo_mode_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s)
+{
+    const int mode = static_cast<int>(obs_data_get_int(s, kMode));
+    apply_atmosphere_mode_settings(mode, s);
+    update_atmo_mode_visibility(p, s, mode);
     return true;
 }
 
 bool atmo_burst_clicked(obs_properties_t *, obs_property_t *, void *data)
 {
     auto *d = static_cast<AtmoData *>(data);
-    if (d && d->sys)
+    if (!d)
+        return false;
+    std::lock_guard<std::mutex> lk(d->mutex);
+    if (d->sys)
         glow_particles_trigger_burst(d->sys);
     return false;
 }
@@ -856,7 +815,7 @@ obs_properties_t *atmo_properties(void *data)
     obs_properties_t *ap = obs_properties_create();
     obs_property_t *mode = obs_properties_add_list(ap, kMode, "Atmosphere Preset",
                                                    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < 11; ++i) {
         GlowAtmosphereModeOut m{};
         if (glow_apply_atmosphere_mode(i, &m))
             obs_property_list_add_int(mode, m.name, i);
@@ -867,8 +826,8 @@ obs_properties_t *atmo_properties(void *data)
                                                  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     const char *snames[] = {"Soft Dot", "Dust Grain", "Sakura Petal", "Glow Orb", "Rain Streak",
                             "Snow Clump", "Heart (SDF)", "Star (SDF)", "Custom Sprite",
-                            "Ember Cinder", "Bokeh Disc"};
-    for (int i = 0; i < 11; ++i)
+                            "Ember Cinder", "Bokeh Disc", "Air Bubble", "Cat Head"};
+    for (int i = 0; i < 13; ++i)
         obs_property_list_add_int(sh, snames[i], i);
 
     obs_property_t *isrc = obs_properties_add_list(ap, kImageSource, "Image Source",
@@ -990,17 +949,7 @@ obs_properties_t *atmo_properties(void *data)
                          : obs_data_create();
     if (!data)
         atmo_defaults(s);
-    const int mode_val = static_cast<int>(obs_data_get_int(s, kMode));
-    auto show = [&](const char *k, bool v) {
-        if (obs_property_t *pr = obs_properties_get(p, k))
-            obs_property_set_visible(pr, v);
-    };
-    const bool is_custom = (mode_val == GLOW_ATMO_CUSTOM);
-    show(kSymbolStyle, is_custom);
-    show(kImageSource, is_custom);
-    show(kImagePath, is_custom && obs_data_get_int(s, kImageSource) == 0);
-    show(kImageFolder, is_custom && obs_data_get_int(s, kImageSource) == 1);
-    show("grp_rain", mode_val == GLOW_ATMO_RAIN);
+    update_atmo_mode_visibility(p, s, static_cast<int>(obs_data_get_int(s, kMode)));
     atmo_adv_changed(p, nullptr, s);
     obs_data_release(s);
     return p;
@@ -1087,6 +1036,67 @@ bool scene_atmosphere_needs_subject_grid(obs_scene_t *scene)
         obs_source_release(e.src);
     }
     return needs;
+}
+
+bool trigger_scene_atmosphere_burst(obs_scene_t *scene)
+{
+    if (!scene)
+        return false;
+    std::vector<AtmoEntry> list;
+    matrix4 ident{};
+    matrix4_identity(&ident);
+    collect_atmo_recursive(scene, ident, list);
+    bool triggered = false;
+    for (auto &e : list) {
+        auto *d = static_cast<AtmoData *>(obs_obj_get_data(e.src));
+        if (d) {
+            std::lock_guard<std::mutex> lk(d->mutex);
+            if (d->sys) {
+                glow_particles_trigger_burst(d->sys);
+                triggered = true;
+            }
+        }
+        obs_source_release(e.src);
+    }
+    return triggered;
+}
+
+void apply_atmosphere_mode_settings(int mode, obs_data_t *s)
+{
+    GlowAtmosphereModeOut m{};
+    if (!s || !glow_apply_atmosphere_mode(mode, &m))
+        return;
+    obs_data_set_int(s, kMode, mode);
+    obs_data_set_int(s, kShape, m.shape);
+    obs_data_set_int(s, kCount, m.count);
+    obs_data_set_double(s, kSize, m.size);
+    obs_data_set_double(s, kSizeVar, m.size_variation);
+    obs_data_set_double(s, kOpacity, m.opacity);
+    obs_data_set_double(s, kBodyOpacity, m.body_opacity);
+    obs_data_set_double(s, kEmission, m.emission);
+    obs_data_set_int(s, kColor, argb_to_obs_abgr(m.color_argb));
+    obs_data_set_int(s, kEndColor, argb_to_obs_abgr(m.end_color_argb));
+    obs_data_set_bool(s, kCoolToAsh, m.cool_to_ash);
+    obs_data_set_bool(s, kCoolGlow, m.cool_glow);
+    obs_data_set_bool(s, kBlinkEnabled, m.blink_enabled);
+    obs_data_set_double(s, kBlinkRhythm, m.blink_rhythm);
+    obs_data_set_double(s, kPulse, m.pulse);
+    obs_data_set_int(s, kMotion, m.motion_style);
+    obs_data_set_double(s, kFallSpeed, m.fall_speed);
+    obs_data_set_double(s, kRiseSpeed, m.rise_speed);
+    obs_data_set_double(s, kLiftStrength, m.lift_strength);
+    obs_data_set_double(s, kDrift, m.drift_speed);
+    obs_data_set_double(s, kDirection, m.direction_deg);
+    obs_data_set_double(s, kTurbulence, m.turbulence);
+    obs_data_set_double(s, kSwirlSize, m.swirl_size);
+    obs_data_set_double(s, kWander, m.wander);
+    obs_data_set_double(s, kDepthScale, m.depth_scale);
+    obs_data_set_double(s, kDepthBlur, m.depth_blur);
+    obs_data_set_double(s, kLightResponse, m.light_response);
+    obs_data_set_double(s, kCastLight, m.cast_light);
+    obs_data_set_double(s, kRainLength, m.rain_length);
+    obs_data_set_double(s, kRainSplashes, m.rain_splashes);
+    obs_data_set_double(s, kRainSheen, m.rain_sheen);
 }
 
 bool render_scene_atmosphere(obs_scene_t *scene,

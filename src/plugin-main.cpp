@@ -15,7 +15,7 @@ EXPORT const char *obs_module_name(void)
 
 EXPORT const char *obs_module_description(void)
 {
-    return "HDR-ready OBS Studio 33+ scene compositing, reactive spatial ambilight, 5-style rim lighting, 7 studio light & gobo modes (Spotlight, Wash, Directional, procedural GPU Foliage Canopy, Window Blinds, Cyber Grid, Water Caustics), volumetric god rays, and 3D depth-participating atmosphere particles.";
+    return "HDR-ready OBS Studio 33+ scene compositing, reactive spatial ambilight, 5-style rim lighting, 8 studio light & gobo modes, 8 coordinated studio environments, drifting fog, scenery & lens effects, 11 atmosphere particle presets, live snapshots, and Plexus Director automation.";
 }
 
 EXPORT const char *obs_module_author(void)
@@ -29,7 +29,7 @@ bool obs_module_load(void)
     register_plexus_glow_light_source();
     register_plexus_glow_atmosphere_source();
     register_plexus_glow_compositor_filter();
-    blog(LOG_INFO, "[obs-plexus-glow] Loaded Plexus Glow v1.1.0 (4 entries)");
+    blog(LOG_INFO, "[obs-plexus-glow] Loaded Plexus Glow v1.2.0 (4 entries)");
     return true;
 }
 

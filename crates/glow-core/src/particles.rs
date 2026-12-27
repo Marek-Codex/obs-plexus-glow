@@ -21,6 +21,7 @@ pub const ATMO_HEARTS: i32 = 6;
 pub const ATMO_STARS: i32 = 7;
 pub const ATMO_BOKEH: i32 = 8;
 pub const ATMO_CUSTOM: i32 = 9;
+pub const ATMO_CATS: i32 = 10;
 
 pub const SHAPE_SOFT_DOT: i32 = 0;
 pub const SHAPE_DUST_GRAIN: i32 = 1;
@@ -33,6 +34,8 @@ pub const SHAPE_STAR_SDF: i32 = 7;
 pub const SHAPE_CUSTOM: i32 = 8;
 pub const SHAPE_EMBER_CINDER: i32 = 9;
 pub const SHAPE_BOKEH_DISC: i32 = 10;
+pub const SHAPE_AIR_BUBBLE: i32 = 11;
+pub const SHAPE_CAT_HEAD: i32 = 12;
 
 pub const MOTION_PRESET: i32 = -1;
 pub const MOTION_FLOAT: i32 = 0;
@@ -284,7 +287,7 @@ fn effective_motion(s: &ParticleSettings) -> i32 {
         ATMO_SNOW => MOTION_FALL,
         ATMO_EMBERS => MOTION_TUMBLE,
         ATMO_SAKURA => MOTION_FLUTTER,
-        ATMO_FIREFLIES | ATMO_HEARTS | ATMO_STARS => MOTION_WANDER,
+        ATMO_FIREFLIES | ATMO_HEARTS | ATMO_STARS | ATMO_CATS => MOTION_WANDER,
         _ => MOTION_FLOAT,
     }
 }
@@ -336,8 +339,7 @@ impl ParticleSystem {
         self.rng_state = s.seed ^ 0xA5A5_1337;
         let target = (s.count.clamp(0, MAX_PARTICLES as i32)) as usize;
         for id in 0..target {
-            let mut p = self.spawn_particle(id as u32, s, None, true);
-            p.age = rand01(&mut self.rng_state) * p.life;
+            let p = self.spawn_particle(id as u32, s, None, true);
             self.particles.push(p);
         }
     }
@@ -351,7 +353,16 @@ impl ParticleSystem {
     ) -> ParticleState {
         let motion = effective_motion(s);
         let (d_lo, d_hi) = resolve_depth_range(s);
-        let plane = d_lo + (d_hi - d_lo) * rand01(&mut self.rng_state);
+        let mut u = rand01(&mut self.rng_state);
+        if d_hi - d_lo > 0.3 {
+            // Like a real room: a few large ones by the lens, the rest thinning into the distance.
+            u = if u < 0.12 {
+                u / 0.12 * 0.18
+            } else {
+                0.18 + 0.82 * ((u - 0.12) / 0.88).powf(0.8)
+            };
+        }
+        let plane = d_lo + (d_hi - d_lo) * u;
         let grain = rand01(&mut self.rng_state);
         let use_box = s.area_mode == 1
             || s.area_mode == 2
@@ -399,21 +410,23 @@ impl ParticleSystem {
         let drift_vx = dir_rad.cos() * s.drift_speed;
         let drift_vy = dir_rad.sin() * s.drift_speed;
 
+        // Parallax: things near the lens cross the frame faster than things far away.
+        let parallax = (0.82 / plane.max(0.45)).clamp(0.7, 1.8);
         let (vx, vy) = match motion {
             MOTION_FALL => {
-                let speed = s.fall_speed.max(10.0) * (0.65 + 0.7 * grain);
+                let speed = s.fall_speed.max(10.0) * (0.65 + 0.7 * grain) * parallax;
                 let wind = s.drift_speed * (0.6 + 0.4 * rand01(&mut self.rng_state));
                 (wind, speed)
             }
             MOTION_FLUTTER => {
-                let speed = s.fall_speed.max(10.0) * (0.45 + 0.55 * grain);
+                let speed = s.fall_speed.max(10.0) * (0.45 + 0.55 * grain) * parallax;
                 (
                     s.drift_speed * 0.5 + (rand01(&mut self.rng_state) - 0.5) * 40.0,
                     speed,
                 )
             }
             MOTION_RISE | MOTION_TUMBLE => {
-                let speed = s.rise_speed.max(10.0) * (0.6 + 0.8 * grain);
+                let speed = s.rise_speed.max(10.0) * (0.6 + 0.8 * grain) * parallax;
                 (
                     s.drift_speed * 0.35 + (rand01(&mut self.rng_state) - 0.5) * 35.0,
                     -speed,
@@ -431,11 +444,26 @@ impl ParticleSystem {
             ),
         };
 
-        let life = match s.mode {
+        let mut life = match s.mode {
             ATMO_RAIN => 1.0 + rand01(&mut self.rng_state) * 1.4,
             ATMO_EMBERS => 2.2 + rand01(&mut self.rng_state) * 3.8,
             _ => 4.5 + rand01(&mut self.rng_state) * 7.5,
         };
+        let mut age = 0.0;
+        if matches!(motion, MOTION_FALL | MOTION_FLUTTER | MOTION_RISE) && !use_box {
+            // Live long enough to cross the whole frame, or the far end stays empty.
+            let speed = vy.abs().max(8.0);
+            life = (REF_H + 320.0) / speed * 1.3;
+            if initial_spread {
+                age = if vy > 0.0 {
+                    y + 160.0
+                } else {
+                    REF_H + 160.0 - y
+                } / speed;
+            }
+        } else if initial_spread {
+            age = rand01(&mut self.rng_state) * life;
+        }
 
         let sprite_count = s.custom_image_count.max(1) as f32;
         ParticleState {
@@ -448,7 +476,7 @@ impl ParticleSystem {
             vy,
             grain,
             plane,
-            age: 0.0,
+            age,
             life,
             spin: rand01(&mut self.rng_state) * std::f32::consts::TAU,
             spin_vel: (rand01(&mut self.rng_state) - 0.5) * 2.2,
@@ -483,9 +511,6 @@ impl ParticleSystem {
         while self.particles.len() < target {
             let id = self.particles.len() as u32;
             let mut p = self.spawn_particle(id, s, subject_grid, !one_shot);
-            if !one_shot {
-                p.age = rand01(&mut self.rng_state) * p.life;
-            }
             p.alive = can_spawn;
             self.particles.push(p);
         }
@@ -832,6 +857,31 @@ mod tests {
             }
         }
         assert!(saw_splash, "expected rain splashes on subject contour");
+    }
+
+    #[test]
+    fn falling_particles_fill_the_whole_frame() {
+        for (mode, fall_speed) in [(ATMO_RAIN, 920.0), (ATMO_SNOW, 115.0), (ATMO_SAKURA, 95.0)] {
+            let s = ParticleSettings {
+                mode,
+                fall_speed,
+                count: 600,
+                ..ParticleSettings::default()
+            };
+            let mut sys = ParticleSystem::new(5);
+            sys.reset(&s);
+            for _ in 0..(40 * 30) {
+                sys.step(&s, 1.0 / 30.0, None);
+            }
+            let mut thirds = [0usize; 3];
+            for p in sys.particles.iter().filter(|p| p.y >= 0.0 && p.y < REF_H) {
+                thirds[(p.y / REF_H * 3.0) as usize] += 1;
+            }
+            assert!(
+                thirds[2] * 10 > thirds[0] * 7,
+                "mode {mode} bunches at the top: {thirds:?}"
+            );
+        }
     }
 
     #[test]

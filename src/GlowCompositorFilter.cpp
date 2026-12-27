@@ -1,5 +1,7 @@
 #include "GlowCompositorFilter.hpp"
+#include "AtmosphereSource.hpp"
 #include "CompositorTypes.hpp"
+#include "StudioEnvironment.hpp"
 
 #include <graphics/matrix4.h>
 
@@ -8,10 +10,63 @@
 #include <string>
 #include <vector>
 
-namespace {
+namespace plexus::glow::comp {
 
-using namespace plexus::glow;
-using namespace plexus::glow::comp;
+CompLookState current_effective_look_locked(const CompData *d)
+{
+    if (!d)
+        return CompLookState{};
+    if (d->morph_active && d->morph_duration > 0.001f) {
+        const float u = std::clamp(d->morph_elapsed / d->morph_duration, 0.0f, 1.0f);
+        const float su = u * u * (3.0f - 2.0f * u);
+        return lerp_look_oklab(d->morph_from, d->morph_to, su);
+    }
+    return d->pending.look;
+}
+
+void persist_source_ref_settings(obs_source_t *filter_src,
+                                 const char *name_key, const std::string &resolved_name,
+                                 const char *uuid_key, const std::string &resolved_uuid)
+{
+    if (!filter_src)
+        return;
+    obs_data_t *s = obs_source_get_settings(filter_src);
+    if (!s)
+        return;
+    if (uuid_key && !resolved_uuid.empty()) {
+        const char *cur = obs_data_get_string(s, uuid_key);
+        if (!cur || resolved_uuid != cur)
+            obs_data_set_string(s, uuid_key, resolved_uuid.c_str());
+    }
+    if (name_key && !resolved_name.empty()) {
+        const char *cur = obs_data_get_string(s, name_key);
+        if (!cur || resolved_name != cur)
+            obs_data_set_string(s, name_key, resolved_name.c_str());
+    }
+    obs_data_release(s);
+}
+
+void sync_resolved_source_ref(CompData *d,
+                              std::string CompSnapshot::*name_member,
+                              std::string CompSnapshot::*uuid_member,
+                              const std::string &prev_name,
+                              const std::string &prev_uuid,
+                              const char *name_key, const std::string &resolved_name,
+                              const char *uuid_key, const std::string &resolved_uuid)
+{
+    const bool uuid_changed = !resolved_uuid.empty() && resolved_uuid != prev_uuid;
+    const bool name_changed = !resolved_name.empty() && resolved_name != prev_name;
+    if (!uuid_changed && !name_changed)
+        return;
+    {
+        std::lock_guard<std::mutex> lk(d->mutex);
+        if (!resolved_uuid.empty())
+            d->pending.*uuid_member = resolved_uuid;
+        if (!resolved_name.empty())
+            d->pending.*name_member = resolved_name;
+    }
+    persist_source_ref_settings(d->source, name_key, resolved_name, uuid_key, resolved_uuid);
+}
 
 void write_look_to_data(obs_data_t *s, const CompLookState &l)
 {
@@ -25,6 +80,20 @@ void write_look_to_data(obs_data_t *s, const CompLookState &l)
     obs_data_set_double(s, kScreenThreshold, l.screen_threshold);
     obs_data_set_double(s, kScreenContrast, l.screen_contrast);
     obs_data_set_double(s, kLightWrap, l.light_wrap);
+
+    obs_data_set_double(s, kFogAmount, l.fog_amount);
+    obs_data_set_int(s, kFogColor, l.fog_color_abgr);
+    obs_data_set_double(s, kFogHeight, l.fog_height);
+    obs_data_set_double(s, kFogSpeed, l.fog_speed);
+    obs_data_set_double(s, kFogLight, l.fog_light);
+
+#define X(name, def) obs_data_set_double(s, #name, l.name);
+    PLEXUS_SCENERY_FLOATS(X)
+#undef X
+#define X(name, def) obs_data_set_int(s, #name, l.name);
+    PLEXUS_SCENERY_COLORS(X)
+#undef X
+    obs_data_set_int(s, kWaveMode, l.wave_mode);
 
     obs_data_set_double(s, kExposure, l.exposure_ev);
     obs_data_set_double(s, kSubjectExp, l.subject_exposure_ev);
@@ -84,6 +153,30 @@ CompLookState read_look_from_data(obs_data_t *s)
     l.screen_contrast = static_cast<float>(obs_data_get_double(s, kScreenContrast));
     l.light_wrap = static_cast<float>(obs_data_get_double(s, kLightWrap));
 
+    // Snapshots and packs saved before fog existed lack these keys: keep the defaults
+    if (obs_data_has_user_value(s, kFogAmount))
+        l.fog_amount = static_cast<float>(std::clamp(obs_data_get_double(s, kFogAmount), 0.0, 1.0));
+    if (obs_data_has_user_value(s, kFogColor))
+        l.fog_color_abgr = static_cast<uint32_t>(obs_data_get_int(s, kFogColor));
+    if (obs_data_has_user_value(s, kFogHeight))
+        l.fog_height = static_cast<float>(obs_data_get_double(s, kFogHeight));
+    if (obs_data_has_user_value(s, kFogSpeed))
+        l.fog_speed = static_cast<float>(obs_data_get_double(s, kFogSpeed));
+    if (obs_data_has_user_value(s, kFogLight))
+        l.fog_light = static_cast<float>(obs_data_get_double(s, kFogLight));
+
+#define X(name, def)                       \
+    if (obs_data_has_user_value(s, #name)) \
+        l.name = static_cast<float>(obs_data_get_double(s, #name));
+    PLEXUS_SCENERY_FLOATS(X)
+#undef X
+#define X(name, def)                       \
+    if (obs_data_has_user_value(s, #name)) \
+        l.name = static_cast<uint32_t>(obs_data_get_int(s, #name));
+    PLEXUS_SCENERY_COLORS(X)
+#undef X
+    l.wave_mode = std::clamp(static_cast<int>(obs_data_get_int(s, kWaveMode)), 0, 2);
+
     l.exposure_ev = static_cast<float>(obs_data_get_double(s, kExposure));
     l.subject_exposure_ev = static_cast<float>(obs_data_get_double(s, kSubjectExp));
     l.background_exposure_ev = static_cast<float>(obs_data_get_double(s, kBgExp));
@@ -136,7 +229,7 @@ void save_snapshot_slot(CompData *d, int slot)
     CompLookState look;
     {
         std::lock_guard<std::mutex> lk(d->mutex);
-        look = d->pending.look;
+        look = current_effective_look_locked(d);
         d->saved_snapshots[slot] = look;
         d->has_snapshot[slot] = true;
     }
@@ -151,29 +244,129 @@ void save_snapshot_slot(CompData *d, int slot)
     }
 }
 
-void recall_snapshot_slot(CompData *d, int slot)
+bool recall_snapshot_slot(CompData *d, int slot)
 {
     if (!d || slot < 0 || slot >= 4)
-        return;
-    std::lock_guard<std::mutex> lk(d->mutex);
-    if (!d->has_snapshot[slot])
-        return;
-    if (d->morph_active && d->morph_duration > 0.001f) {
-        const float u = std::clamp(d->morph_elapsed / d->morph_duration, 0.0f, 1.0f);
-        const float su = u * u * (3.0f - 2.0f * u);
-        d->morph_from = lerp_look_oklab(d->morph_from, d->morph_to, su);
-    } else {
-        d->morph_from = d->pending.look;
-    }
-    d->morph_to = d->saved_snapshots[slot];
-    d->morph_duration = std::clamp(d->pending.snapshot_duration, 0.0f, 5.0f);
-    d->morph_elapsed = 0.0f;
-    if (d->morph_duration <= 0.01f) {
+        return false;
+    CompLookState target{};
+    {
+        std::lock_guard<std::mutex> lk(d->mutex);
+        if (!d->has_snapshot[slot])
+            return false;
+        d->morph_from = current_effective_look_locked(d);
+        d->morph_to = d->saved_snapshots[slot];
         d->pending.look = d->morph_to;
-        d->morph_active = false;
-    } else {
-        d->morph_active = true;
+        d->morph_duration = std::clamp(d->pending.snapshot_duration, 0.0f, 5.0f);
+        d->morph_elapsed = 0.0f;
+        d->morph_active = (d->morph_duration > 0.01f);
+        target = d->morph_to;
     }
+    if (d->source) {
+        obs_data_t *s = obs_source_get_settings(d->source);
+        write_look_to_data(s, target);
+        obs_data_release(s);
+    }
+    return true;
+}
+
+} // namespace plexus::glow::comp
+
+namespace {
+
+using namespace plexus::glow;
+using namespace plexus::glow::comp;
+
+std::mutex g_instances_mutex;
+std::vector<CompData *> g_instances;
+bool g_proc_registered = false;
+
+void refresh_renamed_source_names_in_settings(obs_source_t *filter_src)
+{
+    if (!filter_src)
+        return;
+    obs_data_t *s = obs_source_get_settings(filter_src);
+    if (!s)
+        return;
+    auto sync_one = [&](const char *name_key, const char *uuid_key) {
+        const char *u = obs_data_get_string(s, uuid_key);
+        if (!u || !*u)
+            return;
+        obs_source_t *src = obs_get_source_by_uuid(u);
+        if (!src)
+            return;
+        if (!obs_source_removed(src)) {
+            const char *cur_name = obs_source_get_name(src);
+            const char *saved_name = obs_data_get_string(s, name_key);
+            if (cur_name && *cur_name && (!saved_name || std::strcmp(cur_name, saved_name) != 0))
+                obs_data_set_string(s, name_key, cur_name);
+        }
+        obs_source_release(src);
+    };
+    sync_one(kRefSource, kRefSourceUuid);
+    sync_one(kReactiveSource, kReactiveSourceUuid);
+    sync_one(kAudioSource, kAudioSourceUuid);
+    obs_data_release(s);
+}
+
+void plexus_glow_trigger_proc(void *, calldata_t *cd)
+{
+    const char *target = nullptr;
+    const char *action = nullptr;
+    calldata_get_string(cd, "target", &target);
+    calldata_get_string(cd, "action", &action);
+    const std::string t_str = target ? target : "";
+    const std::string a_str = action ? action : "";
+    bool ok = false;
+
+    std::vector<CompData *> matched;
+    {
+        std::lock_guard<std::mutex> lk(g_instances_mutex);
+        for (CompData *inst : g_instances) {
+            if (!inst || !inst->source)
+                continue;
+            if (t_str.empty()) {
+                matched.push_back(inst);
+                continue;
+            }
+            const char *sn = obs_source_get_name(inst->source);
+            obs_source_t *parent = obs_filter_get_parent(inst->source);
+            const char *pn = parent ? obs_source_get_name(parent) : nullptr;
+            if ((sn && t_str == sn) || (pn && t_str == pn))
+                matched.push_back(inst);
+        }
+    }
+
+    for (CompData *d : matched) {
+        if (a_str == "snapshot_a") ok |= recall_snapshot_slot(d, 0);
+        else if (a_str == "snapshot_b") ok |= recall_snapshot_slot(d, 1);
+        else if (a_str == "snapshot_c") ok |= recall_snapshot_slot(d, 2);
+        else if (a_str == "snapshot_d") ok |= recall_snapshot_slot(d, 3);
+        else if (a_str == "save_snapshot_a") { save_snapshot_slot(d, 0); ok = true; }
+        else if (a_str == "save_snapshot_b") { save_snapshot_slot(d, 1); ok = true; }
+        else if (a_str == "save_snapshot_c") { save_snapshot_slot(d, 2); ok = true; }
+        else if (a_str == "save_snapshot_d") { save_snapshot_slot(d, 3); ok = true; }
+        else if (a_str == "bypass_on") {
+            d->bypass_active.store(true, std::memory_order_relaxed);
+            ok = true;
+        } else if (a_str == "bypass_off") {
+            d->bypass_active.store(false, std::memory_order_relaxed);
+            ok = true;
+        } else if (a_str == "bypass_toggle") {
+            d->bypass_active.store(!d->bypass_active.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+            ok = true;
+        } else if (a_str == "burst") {
+            obs_source_t *parent = obs_filter_get_parent(d->source);
+            obs_scene_t *scene = parent ? obs_scene_from_source(parent) : nullptr;
+            if (scene)
+                ok |= trigger_scene_atmosphere_burst(scene);
+        } else if (a_str.rfind("env_", 0) == 0 && a_str.size() == 5) {
+            const int eid = a_str[4] - '0';
+            if (eid >= 1 && eid <= kStudioEnvironmentCount)
+                ok |= apply_studio_environment(d, eid);
+        }
+    }
+    calldata_set_bool(cd, "success", ok);
 }
 
 void hotkey_bypass_cb(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
@@ -203,10 +396,11 @@ void hotkey_snap_cb(void *data, obs_hotkey_id id, obs_hotkey_t *, bool pressed)
 
 void comp_defaults(obs_data_t *s)
 {
+    const CompLookState ld{};
     obs_data_set_default_int(s, kPreset, 0);
     obs_data_set_default_bool(s, kShowAdvanced, false);
-    obs_data_set_default_double(s, kSubjectDepth, 0.45);
-    obs_data_set_default_double(s, kMasterIntensity, 1.0);
+    obs_data_set_default_double(s, kSubjectDepth, ld.subject_depth);
+    obs_data_set_default_double(s, kMasterIntensity, ld.master_intensity);
     obs_data_set_default_int(s, kPerfProfile, 1); // Balanced
     obs_data_set_default_int(s, kDebugView, 0);
 
@@ -214,63 +408,85 @@ void comp_defaults(obs_data_t *s)
     obs_data_set_default_double(s, kSnapshotDuration, 1.0);
     obs_data_set_default_int(s, kTriggerSnapshotCmd, 0);
 
-    obs_data_set_default_int(s, kScreenMode, GLOW_SCREEN_NONE);
-    obs_data_set_default_double(s, kScreenIntensity, 0.30);
-    obs_data_set_default_double(s, kScreenOpacity, 0.0);
-    obs_data_set_default_double(s, kScreenSpread, 2.0);
-    obs_data_set_default_double(s, kScreenThreshold, 0.72);
-    obs_data_set_default_double(s, kScreenContrast, 0.25);
-    obs_data_set_default_double(s, kLightWrap, 0.0);
+    obs_data_set_default_int(s, kStudioEnv, 0);
+    obs_data_set_default_int(s, kApplyEnvCmd, 0);
+    obs_data_set_default_string(s, kStudioPackPath, "");
+    obs_data_set_default_int(s, kStudioPackCmd, 0);
 
-    obs_data_set_default_double(s, kExposure, 0.0);
-    obs_data_set_default_double(s, kSubjectExp, 0.0);
-    obs_data_set_default_double(s, kBgExp, 0.0);
-    obs_data_set_default_double(s, kBrightness, 0.0);
-    obs_data_set_default_double(s, kContrast, 0.0);
-    obs_data_set_default_double(s, kSaturation, 0.0);
-    obs_data_set_default_double(s, kVibrance, 0.0);
-    obs_data_set_default_int(s, kTintColor, argb_to_obs_abgr(0xFFFFFFFF));
+    obs_data_set_default_double(s, kDirectorMicLift, 0.0);
+    obs_data_set_default_bool(s, kDirectorBeatBurst, false);
+    obs_data_set_default_double(s, kDirectorSceneFade, 0.0);
+
+    obs_data_set_default_int(s, kScreenMode, ld.screen_mode);
+    obs_data_set_default_double(s, kScreenIntensity, ld.screen_intensity);
+    obs_data_set_default_double(s, kScreenOpacity, ld.screen_opacity);
+    obs_data_set_default_double(s, kScreenSpread, ld.screen_spread);
+    obs_data_set_default_double(s, kScreenThreshold, ld.screen_threshold);
+    obs_data_set_default_double(s, kScreenContrast, ld.screen_contrast);
+    obs_data_set_default_double(s, kLightWrap, ld.light_wrap);
+
+    obs_data_set_default_double(s, kFogAmount, ld.fog_amount);
+    obs_data_set_default_int(s, kFogColor, ld.fog_color_abgr);
+    obs_data_set_default_double(s, kFogHeight, ld.fog_height);
+    obs_data_set_default_double(s, kFogSpeed, ld.fog_speed);
+    obs_data_set_default_double(s, kFogLight, ld.fog_light);
+#define X(name, def) obs_data_set_default_double(s, #name, ld.name);
+    PLEXUS_SCENERY_FLOATS(X)
+#undef X
+#define X(name, def) obs_data_set_default_int(s, #name, ld.name);
+    PLEXUS_SCENERY_COLORS(X)
+#undef X
+    obs_data_set_default_int(s, kWaveMode, ld.wave_mode);
+
+    obs_data_set_default_double(s, kExposure, ld.exposure_ev);
+    obs_data_set_default_double(s, kSubjectExp, ld.subject_exposure_ev);
+    obs_data_set_default_double(s, kBgExp, ld.background_exposure_ev);
+    obs_data_set_default_double(s, kBrightness, ld.brightness);
+    obs_data_set_default_double(s, kContrast, ld.contrast);
+    obs_data_set_default_double(s, kSaturation, ld.saturation);
+    obs_data_set_default_double(s, kVibrance, ld.vibrance);
+    obs_data_set_default_int(s, kTintColor, ld.tint_abgr);
 
     obs_data_set_default_string(s, kRefSource, "");
     obs_data_set_default_string(s, kRefSourceUuid, "");
-    obs_data_set_default_double(s, kColorMatch, 0.0);
+    obs_data_set_default_double(s, kColorMatch, ld.color_match);
 
     obs_data_set_default_string(s, kReactiveSource, "");
     obs_data_set_default_string(s, kReactiveSourceUuid, "");
-    obs_data_set_default_double(s, kReactiveStrength, 0.0);
-    obs_data_set_default_bool(s, kReactiveBg, false);
-    obs_data_set_default_bool(s, kFollowBrightness, false);
-    obs_data_set_default_double(s, kFollowDarken, 1.0);
-    obs_data_set_default_double(s, kFollowBrighten, 0.6);
-    obs_data_set_default_bool(s, kFollowBg, false);
-    obs_data_set_default_double(s, kReactiveSmooth, 50.0);
+    obs_data_set_default_double(s, kReactiveStrength, ld.reactive_strength);
+    obs_data_set_default_bool(s, kReactiveBg, ld.reactive_bg);
+    obs_data_set_default_bool(s, kFollowBrightness, ld.follow_brightness);
+    obs_data_set_default_double(s, kFollowDarken, ld.follow_darken);
+    obs_data_set_default_double(s, kFollowBrighten, ld.follow_brighten);
+    obs_data_set_default_bool(s, kFollowBg, ld.follow_bg);
+    obs_data_set_default_double(s, kReactiveSmooth, ld.reactive_smoothing);
     obs_data_set_default_string(s, kAudioSource, "");
     obs_data_set_default_string(s, kAudioSourceUuid, "");
-    obs_data_set_default_double(s, kAudioGain, 0.0);
-    obs_data_set_default_int(s, kAudioBandMode, 0);
+    obs_data_set_default_double(s, kAudioGain, ld.audio_gain);
+    obs_data_set_default_int(s, kAudioBandMode, ld.audio_band_mode);
 
-    obs_data_set_default_bool(s, kRimEnabled, false);
-    obs_data_set_default_int(s, kRimStyle, GLOW_RIM_ONE_SOFT);
-    obs_data_set_default_int(s, kRimFollow, 0);
-    obs_data_set_default_double(s, kRimAngle, -45.0);
-    obs_data_set_default_double(s, kRimSize, 0.55);
-    obs_data_set_default_double(s, kRimOpacity, 0.85);
-    obs_data_set_default_double(s, kRimBrightness, 1.5);
-    obs_data_set_default_double(s, kRimContrast, 0.0);
-    obs_data_set_default_bool(s, kRimIgnoreBorders, false);
-    obs_data_set_default_int(s, kRimColor, argb_to_obs_abgr(0xFF3CA0FF));
-    obs_data_set_default_double(s, kRimSourceColor, 0.0);
-    obs_data_set_default_double(s, kRimSourceSat, 1.5);
-    obs_data_set_default_int(s, kRimBlend, 1);
+    obs_data_set_default_bool(s, kRimEnabled, ld.rim_enabled);
+    obs_data_set_default_int(s, kRimStyle, ld.rim_style);
+    obs_data_set_default_int(s, kRimFollow, ld.rim_follow_mode);
+    obs_data_set_default_double(s, kRimAngle, ld.rim_angle_deg);
+    obs_data_set_default_double(s, kRimSize, ld.rim_size);
+    obs_data_set_default_double(s, kRimOpacity, ld.rim_opacity);
+    obs_data_set_default_double(s, kRimBrightness, ld.rim_brightness);
+    obs_data_set_default_double(s, kRimContrast, ld.rim_contrast);
+    obs_data_set_default_bool(s, kRimIgnoreBorders, ld.rim_ignore_borders);
+    obs_data_set_default_int(s, kRimColor, ld.rim_color_abgr);
+    obs_data_set_default_double(s, kRimSourceColor, ld.rim_source_color);
+    obs_data_set_default_double(s, kRimSourceSat, ld.rim_source_sat);
+    obs_data_set_default_int(s, kRimBlend, ld.rim_blend);
 
-    obs_data_set_default_bool(s, kShadowEnabled, false);
-    obs_data_set_default_bool(s, kShadowFollow, true);
-    obs_data_set_default_double(s, kShadowOpacity, 0.45);
-    obs_data_set_default_double(s, kShadowSoftness, 0.35);
-    obs_data_set_default_double(s, kShadowScale, 1.0);
-    obs_data_set_default_double(s, kShadowDistance, 0.035);
-    obs_data_set_default_double(s, kShadowAngle, 135.0);
-    obs_data_set_default_double(s, kShadowSourceColor, 0.0);
+    obs_data_set_default_bool(s, kShadowEnabled, ld.shadow_enabled);
+    obs_data_set_default_bool(s, kShadowFollow, ld.shadow_follow);
+    obs_data_set_default_double(s, kShadowOpacity, ld.shadow_opacity);
+    obs_data_set_default_double(s, kShadowSoftness, ld.shadow_softness);
+    obs_data_set_default_double(s, kShadowScale, ld.shadow_scale);
+    obs_data_set_default_double(s, kShadowDistance, ld.shadow_distance);
+    obs_data_set_default_double(s, kShadowAngle, ld.shadow_angle_deg);
+    obs_data_set_default_double(s, kShadowSourceColor, ld.shadow_source_color);
 }
 
 void comp_update(void *data, obs_data_t *s)
@@ -281,6 +497,10 @@ void comp_update(void *data, obs_data_t *s)
     n.perf_profile = static_cast<int>(obs_data_get_int(s, kPerfProfile));
     n.debug_view = static_cast<int>(obs_data_get_int(s, kDebugView));
     n.snapshot_duration = static_cast<float>(std::clamp(obs_data_get_double(s, kSnapshotDuration), 0.0, 5.0));
+
+    n.director_mic_lift = static_cast<float>(std::clamp(obs_data_get_double(s, kDirectorMicLift), 0.0, 1.5));
+    n.director_beat_burst = obs_data_get_bool(s, kDirectorBeatBurst);
+    n.director_scene_fade = static_cast<float>(std::clamp(obs_data_get_double(s, kDirectorSceneFade), 0.0, 3.0));
 
     // Read dynamic subject_<id> and subject_grp_<uuid>_<id> checkboxes
     obs_data_item_t *it = obs_data_first(s);
@@ -307,22 +527,52 @@ void comp_update(void *data, obs_data_t *s)
     n.audio_source_uuid = asu ? asu : "";
 
     const int snap_cmd = static_cast<int>(obs_data_get_int(s, kTriggerSnapshotCmd));
+    const int env_cmd = static_cast<int>(obs_data_get_int(s, kApplyEnvCmd));
+    const int pack_cmd = static_cast<int>(obs_data_get_int(s, kStudioPackCmd));
+    const char *pack_path_raw = obs_data_get_string(s, kStudioPackPath);
+    const std::string pack_path = pack_path_raw ? pack_path_raw : "";
+
+    auto resolve_ref_on_change = [&](const std::string &new_name, std::string &new_uuid,
+                                     const std::string &old_name, bool was_init,
+                                     const char *uuid_key) {
+        if (new_name.empty()) {
+            new_uuid.clear();
+            obs_data_set_string(s, uuid_key, "");
+        } else if (was_init && new_name != old_name) {
+            obs_source_t *src = obs_get_source_by_name(new_name.c_str());
+            if (src && !obs_source_removed(src)) {
+                const char *u = obs_source_get_uuid(src);
+                new_uuid = u ? u : "";
+            } else {
+                new_uuid.clear();
+            }
+            if (src)
+                obs_source_release(src);
+            obs_data_set_string(s, uuid_key, new_uuid.c_str());
+        }
+    };
+
+    bool was_init = false;
+    std::string old_ref_name, old_react_name, old_audio_name;
+    {
+        std::lock_guard<std::mutex> lk(d->mutex);
+        was_init = d->initialized;
+        old_ref_name = d->pending.ref_source_name;
+        old_react_name = d->pending.reactive_source_name;
+        old_audio_name = d->pending.audio_source_name;
+    }
+
+    // Resolve UUIDs cleanly outside d->mutex (never call obs_* while locked!)
+    resolve_ref_on_change(n.ref_source_name, n.ref_source_uuid, old_ref_name, was_init, kRefSourceUuid);
+    resolve_ref_on_change(n.reactive_source_name, n.reactive_source_uuid, old_react_name, was_init, kReactiveSourceUuid);
+    resolve_ref_on_change(n.audio_source_name, n.audio_source_uuid, old_audio_name, was_init, kAudioSourceUuid);
 
     {
         std::lock_guard<std::mutex> lk(d->mutex);
-        // Clear stale UUIDs when the user selects a different display name
-        if (n.reactive_source_name != d->pending.reactive_source_name &&
-            n.reactive_source_uuid == d->pending.reactive_source_uuid)
-            n.reactive_source_uuid.clear();
-        if (n.ref_source_name != d->pending.ref_source_name &&
-            n.ref_source_uuid == d->pending.ref_source_uuid)
-            n.ref_source_uuid.clear();
-        if (n.audio_source_name != d->pending.audio_source_name &&
-            n.audio_source_uuid == d->pending.audio_source_uuid)
-            n.audio_source_uuid.clear();
-
+        const bool keep_morph = d->morph_active && approx_same_look(n.look, d->morph_to);
         d->pending = std::move(n);
-        d->morph_active = false;
+        d->morph_active = keep_morph;
+        d->initialized = true;
 
         // Hydrate persisted Snapshot slots A..D
         for (int i = 0; i < 4; ++i) {
@@ -343,6 +593,17 @@ void comp_update(void *data, obs_data_t *s)
         else if (snap_cmd >= 1 && snap_cmd <= 4)
             recall_snapshot_slot(d, snap_cmd - 1);
     }
+    if (env_cmd >= 1 && env_cmd <= kStudioEnvironmentCount) {
+        obs_data_set_int(s, kApplyEnvCmd, 0);
+        apply_studio_environment(d, env_cmd);
+    }
+    if (pack_cmd != 0) {
+        obs_data_set_int(s, kStudioPackCmd, 0);
+        if (pack_cmd == 1 && !pack_path.empty())
+            export_studio_pack(d, pack_path.c_str());
+        else if (pack_cmd == 2 && !pack_path.empty())
+            import_studio_pack(d, pack_path.c_str());
+    }
 }
 
 void *comp_create(obs_data_t *s, obs_source_t *source)
@@ -352,6 +613,7 @@ void *comp_create(obs_data_t *s, obs_source_t *source)
     obs_enter_graphics();
     d->comp_fx = load_effect_checked("shaders/compositor.effect");
     d->field_fx = load_effect_checked("shaders/light_field.effect");
+    d->scenery_fx = load_effect_checked("shaders/scenery.effect");
     d->react_fx = load_effect_checked("shaders/reactive.effect");
     d->canopy_fx = load_effect_checked("shaders/canopy.effect");
     d->atmo_fx = load_effect_checked("shaders/atmosphere.effect");
@@ -372,12 +634,22 @@ void *comp_create(obs_data_t *s, obs_source_t *source)
     for (int i = 0; i < 4; ++i)
         d->hk_snap[i] = obs_hotkey_register_source(source, snap_ids[i], snap_labels[i],
                                                    hotkey_snap_cb, d);
+    {
+        std::lock_guard<std::mutex> lk(g_instances_mutex);
+        g_instances.push_back(d);
+    }
     return d;
 }
 
 void comp_destroy(void *data)
 {
     auto *d = static_cast<CompData *>(data);
+    {
+        std::lock_guard<std::mutex> lk(g_instances_mutex);
+        auto it = std::find(g_instances.begin(), g_instances.end(), d);
+        if (it != g_instances.end())
+            g_instances.erase(it);
+    }
     if (d->hk_bypass != OBS_INVALID_HOTKEY_ID)
         obs_hotkey_unregister(d->hk_bypass);
     for (int i = 0; i < 4; ++i) {
@@ -391,15 +663,31 @@ void comp_destroy(void *data)
     delete d;
 }
 
+void comp_activate(void *data)
+{
+    auto *d = static_cast<CompData *>(data);
+    if (!d)
+        return;
+    std::lock_guard<std::mutex> lk(d->mutex);
+    if (d->pending.director_scene_fade > 0.01f) {
+        d->scene_fade_duration = d->pending.director_scene_fade;
+        d->scene_fade_elapsed = 0.0f;
+        d->scene_fade_active = true;
+    }
+}
+
 void comp_tick(void *data, float seconds)
 {
     auto *d = static_cast<CompData *>(data);
     d->last_dt = std::clamp(seconds, 0.0f, 0.1f);
     std::string audio_name, audio_uuid;
+    bool beat_burst = false;
+    bool should_burst = false;
     {
         std::lock_guard<std::mutex> lk(d->mutex);
         audio_name = d->pending.audio_source_name;
         audio_uuid = d->pending.audio_source_uuid;
+        beat_burst = d->pending.director_beat_burst;
         if (d->morph_active) {
             d->morph_elapsed += d->last_dt;
             if (d->morph_elapsed >= d->morph_duration) {
@@ -407,16 +695,49 @@ void comp_tick(void *data, float seconds)
                 d->morph_active = false;
             }
         }
+        if (d->scene_fade_active) {
+            d->scene_fade_elapsed += d->last_dt;
+            if (d->scene_fade_elapsed >= d->scene_fade_duration)
+                d->scene_fade_active = false;
+        }
+        if (d->director_burst_cooldown > 0.0f)
+            d->director_burst_cooldown = std::max(0.0f, d->director_burst_cooldown - d->last_dt);
     }
+
     std::string res_uuid, res_name;
     d->audio.update_attachment(audio_name, audio_uuid, &res_uuid, &res_name);
-    if (!res_uuid.empty() && res_uuid != audio_uuid) {
-        std::lock_guard<std::mutex> lk(d->mutex);
-        d->pending.audio_source_uuid = res_uuid;
-        if (!res_name.empty())
-            d->pending.audio_source_name = res_name;
-    }
+    sync_resolved_source_ref(d, &CompSnapshot::audio_source_name,
+                             &CompSnapshot::audio_source_uuid,
+                             audio_name, audio_uuid,
+                             kAudioSource, res_name,
+                             kAudioSourceUuid, res_uuid);
     d->audio.tick_smooth(d->last_dt);
+
+    // Plexus Director: smooth Voice/Midrange envelope (0.06 s attack, 0.35 s release)
+    const float mid = d->audio.smooth_mid.load(std::memory_order_relaxed);
+    const float prev_v = d->director_voice_env.load(std::memory_order_relaxed);
+    const float tau = (mid > prev_v) ? 0.06f : 0.35f;
+    const float a = 1.0f - std::exp(-d->last_dt / tau);
+    d->director_voice_env.store(prev_v + (mid - prev_v) * a, std::memory_order_relaxed);
+
+    // Plexus Director: Bass Beat -> Atmosphere Burst trigger (with 1.25 s cooldown)
+    if (beat_burst) {
+        const float b_blk = d->audio.block_beat.load(std::memory_order_relaxed);
+        const float b_sm = d->audio.smooth_beat.load(std::memory_order_relaxed);
+        if (b_blk > 0.55f || b_sm > 0.45f) {
+            std::lock_guard<std::mutex> lk(d->mutex);
+            if (d->director_burst_cooldown <= 0.0f) {
+                d->director_burst_cooldown = 1.25f;
+                should_burst = true;
+            }
+        }
+    }
+    if (should_burst && d->source) {
+        obs_source_t *parent = obs_filter_get_parent(d->source);
+        obs_scene_t *scene = parent ? obs_scene_from_source(parent) : nullptr;
+        if (scene)
+            trigger_scene_atmosphere_burst(scene);
+    }
 }
 
 bool comp_preset_changed(obs_properties_t *, obs_property_t *, obs_data_t *s)
@@ -435,6 +756,10 @@ bool comp_preset_changed(obs_properties_t *, obs_property_t *, obs_data_t *s)
     obs_data_set_double(s, kScreenThreshold, p.screen_threshold);
     obs_data_set_double(s, kScreenContrast, p.screen_contrast);
     obs_data_set_double(s, kLightWrap, p.light_wrap);
+    for (const char *k : {kFogAmount, "bolt_amount", "beam_amount", "aurora_amount", "glass_amount",
+                          "streak_amount"})
+        obs_data_set_double(s, k, 0.0);
+    obs_data_set_int(s, kWaveMode, 0);
     obs_data_set_double(s, kExposure, p.exposure_ev);
     obs_data_set_double(s, kSubjectExp, p.subject_exposure_ev);
     obs_data_set_double(s, kBgExp, p.background_exposure_ev);
@@ -474,7 +799,7 @@ bool add_light_clicked(obs_properties_t *, obs_property_t *, void *data)
     if (!scene)
         return false;
     std::string name = std::string(obs_source_get_name(parent)) + " Light";
-    obs_source_t *light = obs_source_create("plexus_glow_light_source", name.c_str(), nullptr, nullptr);
+    obs_source_t *light = obs_source_create(kSceneLightSourceId, name.c_str(), nullptr, nullptr);
     if (!light)
         return false;
     obs_sceneitem_t *item = obs_scene_add(scene, light);
@@ -511,7 +836,7 @@ bool gen_studio_rig_clicked(obs_properties_t *, obs_property_t *, void *data)
         obs_data_set_double(ld, "wash_intensity", wash);
         obs_data_set_double(ld, "darkness", 1.8);
         obs_data_set_double(ld, "rays_amount", mode == GLOW_LIGHT_BLINDS ? 0.35 : 0.0);
-        obs_source_t *l = obs_source_create("plexus_glow_light_source", (base + suffix).c_str(), ld, nullptr);
+        obs_source_t *l = obs_source_create(kSceneLightSourceId, (base + suffix).c_str(), ld, nullptr);
         obs_data_release(ld);
         if (!l)
             return;
@@ -542,7 +867,7 @@ bool add_atmo_clicked(obs_properties_t *, obs_property_t *, void *data)
     if (!scene)
         return false;
     std::string name = std::string(obs_source_get_name(parent)) + " Atmosphere";
-    obs_source_t *atmo = obs_source_create("plexus_glow_atmosphere_source", name.c_str(), nullptr, nullptr);
+    obs_source_t *atmo = obs_source_create(kAtmosphereSourceId, name.c_str(), nullptr, nullptr);
     if (!atmo)
         return false;
     obs_scene_add(scene, atmo);
@@ -570,8 +895,44 @@ bool snap_recall_clicked(obs_properties_t *, obs_property_t *, void *data)
     obs_data_t *s = obs_source_get_settings(d->source);
     const int slot = static_cast<int>(std::clamp<long long>(obs_data_get_int(s, kSnapshotSlot), 0, 3));
     obs_data_release(s);
-    recall_snapshot_slot(d, slot);
+    return recall_snapshot_slot(d, slot);
+}
+
+bool apply_env_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+    auto *d = static_cast<CompData *>(data);
+    if (!d || !d->source)
+        return false;
+    obs_data_t *s = obs_source_get_settings(d->source);
+    const int env_id = static_cast<int>(obs_data_get_int(s, kStudioEnv));
+    obs_data_release(s);
+    return apply_studio_environment(d, env_id);
+}
+
+bool export_pack_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+    auto *d = static_cast<CompData *>(data);
+    if (!d || !d->source)
+        return false;
+    obs_data_t *s = obs_source_get_settings(d->source);
+    const char *p = obs_data_get_string(s, kStudioPackPath);
+    const std::string path = p ? p : "";
+    obs_data_release(s);
+    if (!path.empty())
+        export_studio_pack(d, path.c_str());
     return false;
+}
+
+bool import_pack_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+    auto *d = static_cast<CompData *>(data);
+    if (!d || !d->source)
+        return false;
+    obs_data_t *s = obs_source_get_settings(d->source);
+    const char *p = obs_data_get_string(s, kStudioPackPath);
+    const std::string path = p ? p : "";
+    obs_data_release(s);
+    return !path.empty() && import_studio_pack(d, path.c_str());
 }
 
 void enum_subject_items_recursive(obs_scene_t *scene, obs_properties_t *sc,
@@ -620,6 +981,8 @@ bool comp_adv_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s)
 obs_properties_t *comp_properties(void *data)
 {
     auto *d = static_cast<CompData *>(data);
+    if (d && d->source)
+        refresh_renamed_source_names_in_settings(d->source);
     obs_properties_t *p = obs_properties_create();
 
     obs_property_t *pr = obs_properties_add_list(p, kPreset, "Quick Preset",
@@ -672,7 +1035,31 @@ obs_properties_t *comp_properties(void *data)
         obs_properties_add_button2(sc, "btn_gen_rig", "Generate 3-Point Studio Rig", gen_studio_rig_clicked, data);
         obs_properties_add_button2(sc, "btn_add_atmo", "Add Plexus Atmosphere", add_atmo_clicked, data);
     }
+    obs_property_t *ev_list = obs_properties_add_list(sc, kStudioEnv, "Studio Environment",
+                                                      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(ev_list, "-- Select Environment --", 0);
+    for (int i = 1; i <= kStudioEnvironmentCount; ++i)
+        obs_property_list_add_int(ev_list, studio_environment_name(i), i);
+    obs_properties_add_button2(sc, "btn_apply_env", "Apply Studio Environment to Scene",
+                               apply_env_clicked, data);
     obs_properties_add_group(p, "grp_scene", "Scene Setup & Subject", OBS_GROUP_NORMAL, sc);
+
+    obs_properties_t *dir = obs_properties_create();
+    obs_property_t *ml = obs_properties_add_float_slider(dir, kDirectorMicLift,
+                                                         "Mic Voice Key Lift", 0.0, 1.5, 0.05);
+    obs_property_float_set_suffix(ml, " EV");
+    obs_properties_add_bool(dir, kDirectorBeatBurst, "Bass Beat Triggers Atmosphere Burst");
+    obs_property_t *sf = obs_properties_add_float_slider(dir, kDirectorSceneFade,
+                                                         "Scene Activation Fade-In", 0.0, 3.0, 0.05);
+    obs_property_float_set_suffix(sf, " s");
+    obs_properties_add_group(p, "grp_director", "Plexus Director (Live Automation)", OBS_GROUP_NORMAL, dir);
+
+    obs_properties_t *pk = obs_properties_create();
+    obs_properties_add_path(pk, kStudioPackPath, "Pack File", OBS_PATH_FILE_SAVE,
+                            "Plexus Glow Studio Pack (*.plexusglow.json *.json)", nullptr);
+    obs_properties_add_button2(pk, "btn_pack_export", "Export Studio Pack", export_pack_clicked, data);
+    obs_properties_add_button2(pk, "btn_pack_import", "Import Studio Pack", import_pack_clicked, data);
+    obs_properties_add_group(p, "grp_pack", "Studio Pack (.plexusglow.json)", OBS_GROUP_NORMAL, pk);
 
     obs_properties_t *rim = obs_properties_create();
     obs_property_t *rt = obs_properties_add_list(rim, kRimStyle, "Style",
@@ -730,6 +1117,47 @@ obs_properties_t *comp_properties(void *data)
     obs_properties_add_float_slider(scr, kScreenContrast, "Diffusion Contrast", 0.0, 1.0, 0.01);
     obs_properties_add_float_slider(scr, kLightWrap, "Optical Light Wrap", 0.0, 1.0, 0.01);
     obs_properties_add_group(p, "grp_screen", "Screen Effects (Dual-Kawase HDR)", OBS_GROUP_NORMAL, scr);
+
+    obs_properties_t *fg = obs_properties_create();
+    obs_properties_add_float_slider(fg, kFogAmount, "Amount", 0.0, 1.0, 0.01);
+    obs_properties_add_color(fg, kFogColor, "Color");
+    obs_properties_add_float_slider(fg, kFogHeight, "Height", 0.0, 1.0, 0.01);
+    obs_properties_add_float_slider(fg, kFogSpeed, "Drift Speed", 0.0, 4.0, 0.05);
+    obs_properties_add_float_slider(fg, kFogLight, "Light Shining Through", 0.0, 2.0, 0.02);
+    obs_properties_add_group(p, "grp_fog", "Drifting Fog", OBS_GROUP_NORMAL, fg);
+
+    obs_properties_t *sy = obs_properties_create();
+    obs_property_t *bolt = obs_properties_add_float_slider(sy, "bolt_amount", "Lightning Bolts", 0.0, 1.0, 0.01);
+    obs_property_set_long_description(
+        bolt, "Bolts strike in time with your Scene Light when it uses the Lightning behavior. "
+              "Never more than 3 flashes per second.");
+    obs_properties_add_float_slider(sy, "bolt_frequency", "Bolt Frequency", 0.05, 1.0, 0.01);
+    obs_properties_add_color(sy, "bolt_color", "Bolt Color");
+    obs_properties_add_float_slider(sy, "beam_amount", "Stage Beams", 0.0, 1.0, 0.01);
+    obs_properties_add_float_slider(sy, "beam_count", "Beam Count", 1.0, 8.0, 1.0);
+    obs_properties_add_float_slider(sy, "beam_width", "Beam Width", 0.0, 1.0, 0.01);
+    obs_properties_add_float_slider(sy, "beam_speed", "Beam Movement Speed", 0.0, 3.0, 0.05);
+    obs_properties_add_color(sy, "beam_color_a", "Beam Color 1");
+    obs_properties_add_color(sy, "beam_color_b", "Beam Color 2");
+    obs_properties_add_float_slider(sy, "aurora_amount", "Northern Lights", 0.0, 1.0, 0.01);
+    obs_properties_add_float_slider(sy, "aurora_height", "Northern Lights Reach", 0.0, 1.0, 0.01);
+    obs_properties_add_float_slider(sy, "aurora_speed", "Northern Lights Speed", 0.0, 4.0, 0.05);
+    obs_properties_add_color(sy, "aurora_color_low", "Northern Lights Lower Color");
+    obs_properties_add_color(sy, "aurora_color_high", "Northern Lights Upper Color");
+    obs_properties_add_group(p, "grp_scenery", "Scenery Behind You", OBS_GROUP_NORMAL, sy);
+
+    obs_properties_t *gl = obs_properties_create();
+    obs_properties_add_float_slider(gl, "glass_amount", "Rain on Glass", 0.0, 1.0, 0.01);
+    obs_properties_add_float_slider(gl, "glass_front", "Rain on Glass in Front of You", 0.0, 1.0, 0.01);
+    obs_property_t *wm = obs_properties_add_list(gl, kWaveMode, "Moving Air / Water",
+                                                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(wm, "Off", 0);
+    obs_property_list_add_int(wm, "Heat Shimmer", 1);
+    obs_property_list_add_int(wm, "Underwater Ripple", 2);
+    obs_properties_add_float_slider(gl, "wave_amount", "Shimmer / Ripple Strength", 0.0, 1.0, 0.01);
+    obs_properties_add_float_slider(gl, "streak_amount", "Lens Streaks", 0.0, 1.0, 0.01);
+    obs_properties_add_color(gl, "streak_color", "Streak Color");
+    obs_properties_add_group(p, "grp_lens", "Glass & Lens", OBS_GROUP_NORMAL, gl);
 
     obs_properties_t *re = obs_properties_create();
     obs_property_t *rl = obs_properties_add_list(re, kReactiveSource, "React To Video Source",
@@ -802,10 +1230,20 @@ void register_plexus_glow_compositor_filter()
     info.create = comp_create;
     info.destroy = comp_destroy;
     info.update = comp_update;
+    info.activate = comp_activate;
     info.video_tick = comp_tick;
     info.video_render = comp_render;
     info.video_get_color_space = comp_get_color_space;
     info.get_defaults = comp_defaults;
     info.get_properties = comp_properties;
     obs_register_source(&info);
+
+    if (!g_proc_registered) {
+        if (proc_handler_t *ph = obs_get_proc_handler()) {
+            proc_handler_add(ph,
+                             "void plexus_glow_trigger(string target, string action, out bool success)",
+                             plexus_glow_trigger_proc, nullptr);
+            g_proc_registered = true;
+        }
+    }
 }

@@ -1,4 +1,4 @@
-// OBS Plexus Glow (v1.0.0) — GPU Procedural Foliage Canopy Shader
+// OBS Plexus Glow — GPU Procedural Foliage Canopy Shader
 // Animates wind gusts and stem-pivoted leaf flutter directly in the vertex shader,
 // unions 4 depth layers with GS_BLEND_OP_MAX, then packs sharp/medium/soft transmission
 // into RGB of a single 512x512 texture. Self-contained (no #include).
