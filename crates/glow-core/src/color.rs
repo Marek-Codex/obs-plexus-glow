@@ -142,6 +142,56 @@ pub fn oklab_lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     [srgb[0], srgb[1], srgb[2], a[3] + (b[3] - a[3]) * t]
 }
 
+/// Converts correlated color temperature (2000K..12000K) plus green/magenta tint (-1..1)
+/// into peak-normalized sRGB [0, 1] using Tanner Helland's Planckian locus approximation.
+pub fn kelvin_to_srgb(kelvin: f32, tint_gm: f32) -> [f32; 3] {
+    let k = if kelvin.is_finite() {
+        kelvin.clamp(2_000.0, 12_000.0)
+    } else {
+        5_600.0
+    };
+    let t = k / 100.0;
+
+    let r = if t <= 66.0 {
+        255.0
+    } else {
+        329.698_73 * (t - 60.0).powf(-0.133_204_76)
+    };
+    let g = if t <= 66.0 {
+        99.470_8 * t.ln() - 161.119_57
+    } else {
+        288.122_16 * (t - 60.0).powf(-0.075_514_85)
+    };
+    let b = if t >= 66.0 {
+        255.0
+    } else if t <= 19.0 {
+        0.0
+    } else {
+        138.517_73 * (t - 10.0).ln() - 305.044_8
+    };
+
+    let tint = tint_gm.clamp(-1.0, 1.0);
+    // Negative tint shifts green, positive shifts magenta (reduces green / boosts R&B).
+    let g_scale = 1.0 - tint * 0.22;
+    let rb_scale = 1.0 + tint.max(0.0) * 0.14;
+    let mut out = [
+        (r / 255.0).clamp(0.0, 1.0) * rb_scale,
+        (g / 255.0).clamp(0.0, 1.0) * g_scale,
+        (b / 255.0).clamp(0.0, 1.0) * rb_scale,
+    ];
+    let peak = out[0].max(out[1]).max(out[2]).max(1e-4);
+    if peak > 1.0 {
+        out[0] /= peak;
+        out[1] /= peak;
+        out[2] /= peak;
+    }
+    [
+        out[0].clamp(0.0, 1.0),
+        out[1].clamp(0.0, 1.0),
+        out[2].clamp(0.0, 1.0),
+    ]
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ToneInput {
@@ -262,7 +312,12 @@ pub struct ReactiveParams {
     pub smoothing_0_100: f32,
     pub audio_rms: f32,
     pub audio_peak: f32,
+    pub audio_bass: f32,
+    pub audio_mid: f32,
+    pub audio_treble: f32,
+    pub audio_beat: f32,
     pub audio_gain: f32,
+    pub band_mode: i32,
 }
 
 #[repr(C)]
@@ -273,6 +328,9 @@ pub struct ReactiveTiming {
     pub exposure_up_alpha: f32,
     pub exposure_down_alpha: f32,
     pub audio_boost: f32,
+    pub rim_audio_boost: f32,
+    pub ambilight_audio_boost: f32,
+    pub atmo_audio_boost: f32,
     pub audio_flash: f32,
 }
 
@@ -299,9 +357,41 @@ pub fn compute_reactive_timing(params: &ReactiveParams) -> ReactiveTiming {
 
     let gain = params.audio_gain.clamp(0.0, 4.0);
     let rms = (params.audio_rms.max(0.0) * gain).min(2.5);
+    let bass = (params.audio_bass.max(0.0) * gain * 1.6).min(2.5);
+    let mid = (params.audio_mid.max(0.0) * gain * 1.6).min(2.5);
+    let treble = (params.audio_treble.max(0.0) * gain * 2.0).min(2.5);
     let peak = (params.audio_peak.max(0.0) * gain).min(3.0);
-    let audio_boost = 1.0 + rms * 1.25;
-    let audio_flash = ((peak - 0.18).max(0.0) * 1.6).clamp(0.0, 1.0);
+    let beat = params.audio_beat.clamp(0.0, 1.0) * (gain > 0.001) as i32 as f32;
+
+    let (audio_boost, rim_audio_boost, ambilight_audio_boost, atmo_audio_boost) =
+        match params.band_mode {
+            1 => {
+                let b = 1.0 + bass * 1.25;
+                (b, b, b, b)
+            }
+            2 => {
+                let b = 1.0 + mid * 1.25;
+                (b, b, b, b)
+            }
+            3 => {
+                let b = 1.0 + treble * 1.25;
+                (b, b, b, b)
+            }
+            4 => (
+                // Multi-Band Studio Split: Bass -> Glow/Light, Mid -> Ambilight, Treble -> Rim & Particles
+                1.0 + bass * 1.30,
+                1.0 + treble * 1.35,
+                1.0 + mid * 1.20,
+                1.0 + treble * 1.40,
+            ),
+            _ => {
+                let b = 1.0 + rms * 1.25;
+                (b, b, b, b)
+            }
+        };
+
+    let peak_flash = ((peak - 0.18).max(0.0) * 1.6).clamp(0.0, 1.0);
+    let audio_flash = peak_flash.max(beat * gain.min(1.5) * 0.85).clamp(0.0, 1.0);
 
     ReactiveTiming {
         attack_alpha: attack_alpha.clamp(0.0, 1.0),
@@ -309,6 +399,9 @@ pub fn compute_reactive_timing(params: &ReactiveParams) -> ReactiveTiming {
         exposure_up_alpha: exp_up.clamp(0.0, 1.0),
         exposure_down_alpha: exp_down.clamp(0.0, 1.0),
         audio_boost,
+        rim_audio_boost,
+        ambilight_audio_boost,
+        atmo_audio_boost,
         audio_flash,
     }
 }
@@ -425,11 +518,25 @@ mod tests {
             smoothing_0_100: 50.0,
             audio_rms: 0.4,
             audio_peak: 0.8,
+            audio_bass: 0.5,
+            audio_mid: 0.2,
+            audio_treble: 0.1,
+            audio_beat: 0.6,
             audio_gain: 1.0,
+            band_mode: 4,
         });
         assert!(t.attack_alpha > t.release_alpha);
         assert!(t.exposure_up_alpha > t.exposure_down_alpha);
-        assert!(t.audio_boost > 1.0);
+        assert!(t.audio_boost > t.rim_audio_boost);
+        assert!(t.ambilight_audio_boost > 1.0);
         assert!(t.audio_flash > 0.0);
+    }
+
+    #[test]
+    fn kelvin_2700_is_warm_and_9000_is_cool() {
+        let warm = kelvin_to_srgb(2_700.0, 0.0);
+        let cool = kelvin_to_srgb(9_000.0, 0.0);
+        assert!(warm[0] > warm[2], "warm={warm:?}");
+        assert!(cool[2] > cool[0], "cool={cool:?}");
     }
 }

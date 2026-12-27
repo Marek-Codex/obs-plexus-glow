@@ -1064,6 +1064,31 @@ bool scene_has_atmosphere(obs_scene_t *scene)
     return any;
 }
 
+bool scene_atmosphere_needs_subject_grid(obs_scene_t *scene)
+{
+    if (!scene)
+        return false;
+    std::vector<AtmoEntry> list;
+    matrix4 ident{};
+    matrix4_identity(&ident);
+    collect_atmo_recursive(scene, ident, list);
+    bool needs = false;
+    for (auto &e : list) {
+        auto *d = static_cast<AtmoData *>(obs_obj_get_data(e.src));
+        if (d && !needs) {
+            std::lock_guard<std::mutex> lk(d->mutex);
+            const auto &ps = d->snap.ps;
+            if (ps.avoid_subject > 0.01f || ps.subject_bounce > 0.01f ||
+                ps.subject_knock > 0.01f ||
+                (ps.mode == GLOW_ATMO_RAIN && ps.rain_splashes > 0.01f)) {
+                needs = true;
+            }
+        }
+        obs_source_release(e.src);
+    }
+    return needs;
+}
+
 bool render_scene_atmosphere(obs_scene_t *scene,
                              const AtmosphereRenderCtx &ctx,
                              gs_texrender_t *&out_atmo_rt,

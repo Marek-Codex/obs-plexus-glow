@@ -5,9 +5,11 @@
 #include <graphics/vec2.h>
 #include <graphics/vec3.h>
 #include <graphics/vec4.h>
+#include "glow_ffi.h"
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace plexus::glow {
@@ -22,9 +24,18 @@ gs_effect_t *load_effect_checked(const char *rel_path);
 bool capture_filter_input(obs_source_t *filter_src, gs_texrender_t *&input_slot,
                           uint32_t w, uint32_t h, enum gs_color_format fmt);
 
+// Resolves a source by UUID first (rename-proof!), falling back to display name.
+// Caller owns the returned obs_source_t* reference (release with obs_source_release).
+obs_source_t *resolve_source_by_name_or_uuid(const std::string &name,
+                                             const std::string &uuid,
+                                             std::string *out_uuid = nullptr,
+                                             std::string *out_name = nullptr);
+
 bool render_external_source_safe(obs_source_t *self_source, const std::string &name,
+                                 const std::string &uuid,
                                  gs_texrender_t *&slot, uint32_t out_w, uint32_t out_h,
                                  enum gs_color_format fmt, gs_texture_t **out_tex,
+                                 std::string *out_resolved_uuid = nullptr,
                                  uint32_t *out_src_w = nullptr, uint32_t *out_src_h = nullptr);
 
 bool source_tree_contains(obs_source_t *root, obs_source_t *needle);
@@ -66,17 +77,36 @@ struct ActiveRenderGuard {
 void set_compositor_capturing_base(bool active);
 bool is_compositor_capturing_base();
 
-// Lock-free audio metering helper (attachment managed strictly on video_tick / destroy).
+// Lock-free 3-band audio DSP metering helper with auto-recovery & 120ms silence timeout.
+// Attachment lifecycle is managed strictly on video_tick / destroy.
 struct AudioMeterState {
     obs_weak_source_t *weak = nullptr;
     std::string attached_name;
+    std::string attached_uuid;
     bool attached = false;
+    float recheck_accum = 0.0f;
+
+    std::mutex dsp_mutex;
+    GlowAudioAnalyzer *analyzer = nullptr;
+
+    std::atomic<uint64_t> last_callback_ns{0};
     std::atomic<float> block_rms{0.0f};
     std::atomic<float> block_peak{0.0f};
+    std::atomic<float> block_bass{0.0f};
+    std::atomic<float> block_mid{0.0f};
+    std::atomic<float> block_treble{0.0f};
+    std::atomic<float> block_beat{0.0f};
+
     std::atomic<float> smooth_rms{0.0f};
     std::atomic<float> smooth_peak{0.0f};
+    std::atomic<float> smooth_bass{0.0f};
+    std::atomic<float> smooth_mid{0.0f};
+    std::atomic<float> smooth_treble{0.0f};
+    std::atomic<float> smooth_beat{0.0f};
 
-    void update_attachment(const std::string &desired_name);
+    void update_attachment(const std::string &desired_name, const std::string &desired_uuid,
+                           std::string *out_resolved_uuid = nullptr,
+                           std::string *out_resolved_name = nullptr);
     void tick_smooth(float dt_sec);
     void detach();
 };
@@ -84,8 +114,12 @@ struct AudioMeterState {
 // Utility to check whether a scene item is visible or currently running a hide transition.
 bool sceneitem_visible_or_hiding(obs_sceneitem_t *item);
 
-// Returns a stable unique key for a sceneitem (e.g. "subject_<id>").
+// Returns a stable unique key for a sceneitem:
+// - Root scene: "subject_<id>" (100% backward-compatible with v1.0.0)
+// - Nested group: "subject_grp_<uuid_or_name>_<id>" (prevents ID collisions across groups)
 std::string subject_setting_key(obs_sceneitem_t *item);
+std::string subject_setting_key_qualified(obs_scene_t *scene, obs_sceneitem_t *item,
+                                          bool is_root_scene);
 
 // Checks if `src` is a Plexus Glow scene metadata source (Light or Atmosphere).
 bool is_glow_light_source(obs_source_t *src);

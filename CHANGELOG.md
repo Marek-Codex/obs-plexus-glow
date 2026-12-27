@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0 — 2026-12-27
+
+Performance, reliability, and studio workflow upgrade for **OBS Plexus Glow**:
+- **Zero-stall GPU readbacks**: Double-buffered `gs_stagesurf_t[2]` for both Reactive Centroid tracking and the 80×45 Atmosphere Subject Collision Grid; collision readbacks are now automatically skipped when no Atmosphere particle source needs them and throttled by Performance Profile.
+- **Hardened Subject, Group & Source references**:
+  - Scene-qualified subject keys supporting recursive selection inside nested OBS Groups, with plan-derived `has_subject` (hidden/deleted subjects cleanly disable subject-dependent passes).
+  - Rename-proof UUID + display-name source references for Reference, Reactive, and Audio sources (with backward-compatible migration).
+  - Audio meter upgraded with weak-reference validation, UUID tracking, automatic reconnection on recreate, and a 120 ms silence decay timeout.
+- **3-Band Frequency-Separated Audio DSP (`crates/glow-core/src/audio.rs`)**: Butterworth 2nd-order crossover separating **Bass (<180 Hz)**, **Mid (180–2200 Hz)**, and **Treble (>2200 Hz)** plus a beat onset detector (90 ms refractory window) assignable in the Compositor.
+- **4 Live Lighting Snapshots (A–D) + OKLab Morph Transitions**: Save/recall looks with smooth `0–5 s` OKLab easing and **5 OBS Hotkeys** (`Snapshot A–D` + `Bypass All Lighting`).
+- **9 Animated Light Behaviors** on `Plexus Scene Light`: `Candle`, `Faulty Neon`, `Lightning`, `Police`, `Breathing`, `TV`, `Lighthouse`, `Traffic`, and `Aquarium` with speed, amount, and phase controls.
+- **Studio Lighting Controls**: Kelvin Color Temperature (`2000K–12000K` + G/M tint), per-light `Solo` / `Mute`, and 1-click **Generate 3-Point Studio Rig**.
+- **Compositor Workflow & Diagnostics**: `Master Intensity` (`0–100%`), **3 Performance Profiles** (`Eco`, `Balanced`, `Quality / Cinematic` scaling light-field resolution, god-ray steps, and collision rate), and **6 Diagnostic Views** (`Final Output`, `50/50 Split`, `Subject / Rim / Light Mask`, `Bloom Field`, `16×9 Reactive Grid`, `Shadow & God-Rays Field`).
+- **Modular 3-file Compositor split**: Separated `CompositorTypes.hpp`, `CompositorRenderer.cpp`, and `GlowCompositorFilter.cpp`.
+
 ## 1.0.0 — 2026-12-27
 
 Initial release of **OBS Plexus Glow** by Marek (Plexus Forge):

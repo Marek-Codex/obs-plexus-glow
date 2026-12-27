@@ -33,6 +33,7 @@ bool render_scene_atmosphere(obs_scene_t *scene,
                              enum gs_color_format fmt);
 
 bool scene_has_atmosphere(obs_scene_t *scene);
+bool scene_atmosphere_needs_subject_grid(obs_scene_t *scene);
 
 } // namespace plexus::glow
 

@@ -51,6 +51,7 @@ uniform float rays_time = 0.0;
 uniform float rays_drift = 0.3;
 uniform float rays_opposing = 0.5;
 uniform float rays_fading = 0.3;
+uniform int rays_steps = 16;
 
 struct VertData {
     float4 pos : POSITION;
@@ -283,18 +284,19 @@ float4 PSGodRaysCapture(VertData v) : TARGET
         aperture *= lerp(1.0, saturate(m), gobo_amount);
     }
 
-    // 16-step occlusion march between subject plane and wall
+    // Configurable volumetric occlusion march (Eco: 8, Balanced: 16, Quality: 24)
+    int steps = clamp(rays_steps, 4, 24);
     float occ = 0.0;
-    [unroll]
-    for (int i = 0; i < 16; ++i) {
-        float t = lerp(plane, 1.0, ((float)i + 0.5) / 16.0);
+    [loop]
+    for (int i = 0; i < steps; ++i) {
+        float t = lerp(plane, 1.0, ((float)i + 0.5) / (float)steps);
         float2 cross_uv = (light_mode == 0)
             ? (light_emitter + (v.uv - light_emitter) * (plane / t))
             : (v.uv - light_travel * (t - plane) * 0.8 / metric);
         occ += 1.0 - cov_at(cross_uv);
     }
 
-    return float4((occ / 16.0) * env * aperture, 0.0, 0.0, 1.0);
+    return float4((occ / (float)steps) * env * aperture, 0.0, 0.0, 1.0);
 }
 
 technique ExtractMonitor   { pass { vertex_shader = VSDefault(v); pixel_shader = PSExtractMonitor(v); } }

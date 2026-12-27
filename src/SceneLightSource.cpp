@@ -71,6 +71,17 @@ constexpr const char *kLeafVariation = "leaf_variation";
 constexpr const char *kCustomGoboPath = "custom_gobo_path";
 constexpr const char *kCustomGoboStyle = "custom_gobo_style";
 
+// Studio Color Temperature, Solo / Mute & Animated Light Behaviors
+constexpr const char *kColorMode = "color_mode";         // 0=RGB, 1=Kelvin
+constexpr const char *kKelvinTemp = "kelvin_temp";       // 2000..12000 K
+constexpr const char *kKelvinTint = "kelvin_tint";       // -1..1 G/M
+constexpr const char *kSoloLight = "solo_light";
+constexpr const char *kMuteLight = "mute_light";
+constexpr const char *kBehaviorMode = "behavior_mode";   // 0..9
+constexpr const char *kBehaviorSpeed = "behavior_speed";
+constexpr const char *kBehaviorAmount = "behavior_amount";
+constexpr const char *kBehaviorPhase = "behavior_phase";
+
 struct LightData {
     obs_source_t *source = nullptr;
     std::mutex mutex;
@@ -293,6 +304,16 @@ void light_defaults(obs_data_t *s)
 
     obs_data_set_default_string(s, kCustomGoboPath, "");
     obs_data_set_default_int(s, kCustomGoboStyle, 0);
+
+    obs_data_set_default_int(s, kColorMode, 0);
+    obs_data_set_default_double(s, kKelvinTemp, 5600.0);
+    obs_data_set_default_double(s, kKelvinTint, 0.0);
+    obs_data_set_default_bool(s, kSoloLight, false);
+    obs_data_set_default_bool(s, kMuteLight, false);
+    obs_data_set_default_int(s, kBehaviorMode, GLOW_BEHAVIOR_NONE);
+    obs_data_set_default_double(s, kBehaviorSpeed, 1.0);
+    obs_data_set_default_double(s, kBehaviorAmount, 0.85);
+    obs_data_set_default_double(s, kBehaviorPhase, 0.0);
 }
 
 void light_update(void *data, obs_data_t *s)
@@ -300,7 +321,17 @@ void light_update(void *data, obs_data_t *s)
     auto *d = static_cast<LightData *>(data);
     std::lock_guard<std::mutex> lk(d->mutex);
     d->show_guide = obs_data_get_bool(s, kShowGuide);
-    d->guide_color = static_cast<uint32_t>(obs_data_get_int(s, kColor));
+    if (obs_data_get_int(s, kColorMode) == 1) {
+        float rgb[3]{};
+        glow_kelvin_to_srgb(static_cast<float>(obs_data_get_double(s, kKelvinTemp)),
+                            static_cast<float>(obs_data_get_double(s, kKelvinTint)), rgb);
+        const uint32_t r = static_cast<uint32_t>(std::clamp(rgb[0], 0.0f, 1.0f) * 255.0f);
+        const uint32_t g = static_cast<uint32_t>(std::clamp(rgb[1], 0.0f, 1.0f) * 255.0f);
+        const uint32_t b = static_cast<uint32_t>(std::clamp(rgb[2], 0.0f, 1.0f) * 255.0f);
+        d->guide_color = 0xFF000000u | (b << 16) | (g << 8) | r;
+    } else {
+        d->guide_color = static_cast<uint32_t>(obs_data_get_int(s, kColor));
+    }
     const char *gp = obs_data_get_string(s, kCustomGoboPath);
     d->custom_gobo_path = gp ? gp : "";
     d->custom_gobo_style = static_cast<int>(obs_data_get_int(s, kCustomGoboStyle));
@@ -395,6 +426,14 @@ bool light_mode_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s)
     show(kCausticSpeed, is_caustic);
     show(kCustomGoboPath, is_custom_gobo);
     show(kCustomGoboStyle, is_custom_gobo);
+    const bool is_kelvin = (obs_data_get_int(s, kColorMode) == 1);
+    show(kColor, !is_kelvin);
+    show(kKelvinTemp, is_kelvin);
+    show(kKelvinTint, is_kelvin);
+    const bool is_anim = (obs_data_get_int(s, kBehaviorMode) > 0);
+    show(kBehaviorSpeed, is_anim);
+    show(kBehaviorAmount, is_anim);
+    show(kBehaviorPhase, is_anim);
     show("grp_rays", !is_wash);
     return true;
 }
@@ -500,10 +539,20 @@ obs_properties_t *light_properties(void *data)
     obs_property_set_modified_callback(mode, light_mode_changed);
 
     obs_properties_add_bool(p, kShowGuide, "Show Placement Gizmo in Preview");
+    obs_properties_add_bool(p, kSoloLight, "Solo This Light");
+    obs_properties_add_bool(p, kMuteLight, "Mute This Light");
 
     obs_properties_t *ls = obs_properties_create();
     obs_properties_add_float_slider(ls, kOpacity, "Opacity", 0.0, 1.0, 0.01);
+    obs_property_t *cm = obs_properties_add_list(ls, kColorMode, "Color Mode",
+                                                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(cm, "RGB Picker", 0);
+    obs_property_list_add_int(cm, "Studio Kelvin Temperature", 1);
+    obs_property_set_modified_callback(cm, light_mode_changed);
     obs_properties_add_color(ls, kColor, "Light Color");
+    obs_property_t *kt = obs_properties_add_float_slider(ls, kKelvinTemp, "Color Temperature", 2000.0, 12000.0, 50.0);
+    obs_property_float_set_suffix(kt, " K");
+    obs_properties_add_float_slider(ls, kKelvinTint, "Green / Magenta Tint", -1.0, 1.0, 0.02);
     obs_properties_add_color(ls, kEdgeColor, "Transition / Fringe Color");
     obs_properties_add_bool(ls, kSurfaceLighting, "Light Surfaces");
     obs_property_t *ev = obs_properties_add_float_slider(ls, kBrightness, "Intensity", 0.0, 2.5, 0.02);
@@ -574,6 +623,29 @@ obs_properties_t *light_properties(void *data)
     obs_properties_add_float_slider(ry, kRaysOpposing, "Crossing Rays", 0.0, 1.0, 0.01);
     obs_properties_add_float_slider(ry, kRaysFading, "Ray Fading", 0.0, 1.0, 0.01);
     obs_properties_add_group(p, "grp_rays", "Volumetric God Rays", OBS_GROUP_NORMAL, ry);
+
+    obs_properties_t *bh = obs_properties_create();
+    obs_property_t *bm = obs_properties_add_list(bh, kBehaviorMode, "Behavior",
+                                                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    const char *bnames[] = {
+        "Static",
+        "Candle / Firelight",
+        "Faulty Neon Sign",
+        "Thunderstorm Lightning",
+        "Police / Emergency Strobe",
+        "Smooth Breathing",
+        "CRT / Television Flicker",
+        "Rotating Lighthouse",
+        "Passing Street Traffic",
+        "Underwater Aquarium",
+    };
+    for (int i = 0; i < 10; ++i)
+        obs_property_list_add_int(bm, bnames[i], i);
+    obs_property_set_modified_callback(bm, light_mode_changed);
+    obs_properties_add_float_slider(bh, kBehaviorSpeed, "Speed", 0.1, 4.0, 0.05);
+    obs_properties_add_float_slider(bh, kBehaviorAmount, "Intensity", 0.0, 1.0, 0.02);
+    obs_properties_add_float_slider(bh, kBehaviorPhase, "Phase / Seed Offset", 0.0, 10.0, 0.1);
+    obs_properties_add_group(p, "grp_behavior", "Animated Behavior", OBS_GROUP_NORMAL, bh);
 
     obs_data_t *s = data ? obs_source_get_settings(static_cast<LightData *>(data)->source)
                          : obs_data_create();
@@ -668,12 +740,38 @@ size_t resolve_scene_lights(obs_scene_t *scene, uint32_t canvas_w, uint32_t canv
 
     // OBS enumerates items back-to-front; reverse so topmost visible light is Primary Key Light [0].
     std::reverse(found.begin(), found.end());
+
+    // Honor Solo / Mute flags across all visible Plexus Scene Lights.
+    bool any_solo = false;
+    std::vector<LightEntry> active_entries;
+    active_entries.reserve(found.size());
+    for (const LightEntry &e : found) {
+        obs_data_t *s = obs_source_get_settings(e.src);
+        if (!s)
+            continue;
+        if (obs_data_get_bool(s, kSoloLight))
+            any_solo = true;
+        obs_data_release(s);
+    }
+    for (const LightEntry &e : found) {
+        obs_data_t *s = obs_source_get_settings(e.src);
+        if (!s)
+            continue;
+        const bool muted = obs_data_get_bool(s, kMuteLight);
+        const bool solo = obs_data_get_bool(s, kSoloLight);
+        obs_data_release(s);
+        if (any_solo ? (solo && !muted) : !muted)
+            active_entries.push_back(e);
+    }
+    if (active_entries.empty())
+        return 0;
+
     const double now_sec = glow_animation_seconds();
-    const size_t n = std::min(found.size(), kMaxSceneLights);
+    const size_t n = std::min(active_entries.size(), kMaxSceneLights);
     size_t count = 0;
 
     for (size_t i = 0; i < n; ++i) {
-        const LightEntry &e = found[i];
+        const LightEntry &e = active_entries[i];
         obs_data_t *s = obs_source_get_settings(e.src);
         if (!s)
             continue;
@@ -704,7 +802,13 @@ size_t resolve_scene_lights(obs_scene_t *scene, uint32_t canvas_w, uint32_t canv
         inp.wash_intensity = static_cast<float>(obs_data_get_double(s, kWashIntensity));
         inp.wash_blend = static_cast<int32_t>(obs_data_get_int(s, kWashBlend));
         inp.coverage_full = static_cast<float>(obs_data_get_double(s, kCoverageFull));
-        obs_abgr_to_rgb_floats(static_cast<uint32_t>(obs_data_get_int(s, kColor)), inp.light_color);
+        if (obs_data_get_int(s, kColorMode) == 1) {
+            glow_kelvin_to_srgb(static_cast<float>(obs_data_get_double(s, kKelvinTemp)),
+                                static_cast<float>(obs_data_get_double(s, kKelvinTint)),
+                                inp.light_color);
+        } else {
+            obs_abgr_to_rgb_floats(static_cast<uint32_t>(obs_data_get_int(s, kColor)), inp.light_color);
+        }
         obs_abgr_to_rgb_floats(static_cast<uint32_t>(obs_data_get_int(s, kEdgeColor)), inp.edge_color);
         obs_abgr_to_rgb_floats(static_cast<uint32_t>(obs_data_get_int(s, kLeafShadowColor)), inp.leaf_shadow_color);
         obs_abgr_to_rgb_floats(static_cast<uint32_t>(obs_data_get_int(s, kLeafTint)), inp.leaf_tint);
@@ -728,6 +832,10 @@ size_t resolve_scene_lights(obs_scene_t *scene, uint32_t canvas_w, uint32_t canv
         inp.rays_drift = static_cast<float>(obs_data_get_double(s, kRaysDrift));
         inp.rays_opposing = static_cast<float>(obs_data_get_double(s, kRaysOpposing));
         inp.rays_fading = static_cast<float>(obs_data_get_double(s, kRaysFading));
+        inp.behavior_mode = static_cast<int32_t>(obs_data_get_int(s, kBehaviorMode));
+        inp.behavior_speed = static_cast<float>(obs_data_get_double(s, kBehaviorSpeed));
+        inp.behavior_amount = static_cast<float>(obs_data_get_double(s, kBehaviorAmount));
+        inp.behavior_phase = static_cast<float>(obs_data_get_double(s, kBehaviorPhase));
         inp.time_sec = now_sec;
 
         out.canopy_params.coverage = static_cast<float>(obs_data_get_double(s, kCanopyCoverage));

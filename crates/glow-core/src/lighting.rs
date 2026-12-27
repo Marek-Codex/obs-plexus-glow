@@ -12,6 +12,17 @@ pub const LIGHT_CYBER_GRID: i32 = 5;
 pub const LIGHT_CAUSTICS: i32 = 6;
 pub const LIGHT_CUSTOM_GOBO: i32 = 7;
 
+pub const LIGHT_BEHAVIOR_NONE: i32 = 0;
+pub const LIGHT_BEHAVIOR_CANDLE: i32 = 1;
+pub const LIGHT_BEHAVIOR_FAULTY_NEON: i32 = 2;
+pub const LIGHT_BEHAVIOR_LIGHTNING: i32 = 3;
+pub const LIGHT_BEHAVIOR_POLICE: i32 = 4;
+pub const LIGHT_BEHAVIOR_BREATHING: i32 = 5;
+pub const LIGHT_BEHAVIOR_TELEVISION: i32 = 6;
+pub const LIGHT_BEHAVIOR_LIGHTHOUSE: i32 = 7;
+pub const LIGHT_BEHAVIOR_TRAFFIC: i32 = 8;
+pub const LIGHT_BEHAVIOR_AQUARIUM: i32 = 9;
+
 const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
 
 #[inline]
@@ -63,6 +74,10 @@ pub struct SpotlightInput {
     pub rays_drift: f32,
     pub rays_opposing: f32,
     pub rays_fading: f32,
+    pub behavior_mode: i32,
+    pub behavior_speed: f32,
+    pub behavior_amount: f32,
+    pub behavior_phase: f32,
     pub time_sec: f64,
 }
 
@@ -128,7 +143,147 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
     let plane = subject_plane_scale(input.subject_depth);
     let size = input.radius_norm.max(0.01);
     let tilt = input.tilt_deg.clamp(0.0, 80.0) * DEG_TO_RAD;
-    let dir = input.direction_deg * DEG_TO_RAD;
+
+    // Procedural animated light behaviors (applied before cone/ray geometry).
+    let mut cx = input.center_x_uv;
+    let mut cy = input.center_y_uv;
+    let mut dir_deg = input.direction_deg;
+    let mut opacity = input.opacity.clamp(0.0, 1.0);
+    let mut brightness_ev = input.brightness_ev.clamp(0.0, 2.5);
+    let mut wash_int = input.wash_intensity.clamp(0.0, 1.0);
+    let mut light_color = input.light_color;
+    let mut edge_color = input.edge_color;
+    let b_amt = input.behavior_amount.clamp(0.0, 1.0);
+    if input.behavior_mode > 0 && b_amt > 0.001 {
+        let t = (input.time_sec * input.behavior_speed.clamp(0.05, 5.0) as f64) as f32
+            + input.behavior_phase * 0.1;
+        let tau = std::f32::consts::TAU;
+        let hash = |x: f32| -> f32 { (x * 12.9898).sin().mul_add(43_758.547, 0.0).fract().abs() };
+        let lerp_c = |a: [f32; 3], b: [f32; 3], w: f32| -> [f32; 3] {
+            let k = w.clamp(0.0, 1.0);
+            [
+                a[0] + (b[0] - a[0]) * k,
+                a[1] + (b[1] - a[1]) * k,
+                a[2] + (b[2] - a[2]) * k,
+            ]
+        };
+        match input.behavior_mode {
+            LIGHT_BEHAVIOR_CANDLE => {
+                let flick = 0.55 * (t * 7.3).sin()
+                    + 0.30 * (t * 17.9 + 1.1).sin()
+                    + 0.15 * (t * 29.3 + 2.4).sin();
+                let mul = (1.0 + flick * 0.24 * b_amt).max(0.2);
+                brightness_ev = (brightness_ev + mul.log2()).clamp(0.0, 2.5);
+                wash_int = (wash_int * mul).clamp(0.0, 1.0);
+                cx += (t * 3.1).sin() * 0.008 * b_amt;
+                cy += (t * 4.7 + 0.7).cos() * 0.006 * b_amt;
+                light_color = lerp_c(light_color, [1.0, 0.58, 0.22], 0.35 * b_amt);
+            }
+            LIGHT_BEHAVIOR_FAULTY_NEON => {
+                let step = (t * 14.0).floor();
+                let drop = hash(step + input.behavior_phase);
+                let buzz = 0.90 + 0.10 * (t * 48.0).sin();
+                let gain = if drop < 0.16 {
+                    0.12
+                } else if drop < 0.28 {
+                    0.55
+                } else {
+                    buzz
+                };
+                opacity *= 1.0 + (gain - 1.0) * b_amt;
+            }
+            LIGHT_BEHAVIOR_LIGHTNING => {
+                let bucket = (t * 1.1).floor();
+                let local = t * 1.1 - bucket;
+                let storm = hash(bucket * 3.17 + input.behavior_phase);
+                let pulse = if storm > 0.45 && local < 0.28 {
+                    let f1 = (1.0 - (local / 0.09).min(1.0)).powi(2);
+                    let f2 = if local > 0.13 {
+                        (1.0 - ((local - 0.13) / 0.12).min(1.0)).powi(2) * 0.75
+                    } else {
+                        0.0
+                    };
+                    (f1 + f2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                opacity *= 1.0 - b_amt + b_amt * (0.08 + pulse * 0.92);
+                brightness_ev = (brightness_ev + pulse * 0.9 * b_amt).clamp(0.0, 2.5);
+                light_color = lerp_c(light_color, [0.80, 0.90, 1.0], pulse * 0.65 * b_amt);
+            }
+            LIGHT_BEHAVIOR_POLICE => {
+                let cyc = (t * 2.4).fract();
+                let is_red = cyc < 0.5;
+                let sub = (cyc * 4.0).fract();
+                let strobe = if sub < 0.35 || (sub > 0.5 && sub < 0.85) {
+                    1.0
+                } else {
+                    0.2
+                };
+                let target_col = if is_red {
+                    [1.0, 0.10, 0.14]
+                } else {
+                    [0.12, 0.42, 1.0]
+                };
+                light_color = lerp_c(light_color, target_col, b_amt);
+                edge_color = lerp_c(edge_color, target_col, b_amt);
+                opacity *= 1.0 - b_amt * 0.8 * (1.0 - strobe);
+                cx += (if is_red { -0.06 } else { 0.06 }) * b_amt;
+            }
+            LIGHT_BEHAVIOR_BREATHING => {
+                let w = 0.5 + 0.5 * (t * 1.4).sin();
+                let gain = 0.35 + 0.65 * w;
+                opacity *= 1.0 + (gain - 1.0) * b_amt;
+                wash_int *= 1.0 + (gain - 1.0) * b_amt;
+            }
+            LIGHT_BEHAVIOR_TELEVISION => {
+                let cut = (t * 2.2).floor();
+                let next_cut = cut + 1.0;
+                let blend = (t * 2.2 - cut).clamp(0.0, 1.0);
+                let palette = [
+                    [0.45, 0.72, 1.0],
+                    [1.0, 0.65, 0.42],
+                    [0.65, 0.95, 0.85],
+                    [0.92, 0.45, 0.85],
+                ];
+                let c0 = palette[(hash(cut) * 3.99) as usize];
+                let c1 = palette[(hash(next_cut) * 3.99) as usize];
+                let tv_col = lerp_c(c0, c1, blend);
+                let lv = 0.55 + 0.45 * hash(cut * 1.7 + 0.3);
+                light_color = lerp_c(light_color, tv_col, 0.85 * b_amt);
+                opacity *= 1.0 + (lv - 1.0) * 0.55 * b_amt;
+            }
+            LIGHT_BEHAVIOR_LIGHTHOUSE => {
+                dir_deg += t * 48.0 * b_amt + input.behavior_phase * 25.0;
+            }
+            LIGHT_BEHAVIOR_TRAFFIC => {
+                let pass = (t * 0.32).fract();
+                cx = -0.25 + pass * 1.50;
+                let fade = (pass * std::f32::consts::PI).sin().max(0.0);
+                opacity *= 1.0 - b_amt + b_amt * fade;
+                if (t * 0.32).floor() as i32 % 2 != 0 {
+                    light_color = lerp_c(light_color, [1.0, 0.25, 0.16], 0.55 * b_amt);
+                } else {
+                    light_color = lerp_c(light_color, [1.0, 0.93, 0.78], 0.55 * b_amt);
+                }
+            }
+            LIGHT_BEHAVIOR_AQUARIUM => {
+                let w1 = 0.5 + 0.5 * (t * 0.85).sin();
+                let w2 = (t * 0.53 + 1.2).sin();
+                light_color = lerp_c(
+                    light_color,
+                    lerp_c([0.16, 0.78, 1.0], [0.22, 1.0, 0.72], w1),
+                    0.75 * b_amt,
+                );
+                cx += w2 * 0.04 * b_amt;
+                cy += (t * 0.41 * tau * 0.25).cos() * 0.025 * b_amt;
+                opacity *= 1.0 + (0.78 + 0.22 * w1 - 1.0) * b_amt;
+            }
+            _ => {}
+        }
+    }
+
+    let dir = dir_deg * DEG_TO_RAD;
 
     let is_spot = mode == LIGHT_SPOTLIGHT;
     let shift = if is_spot {
@@ -136,17 +291,11 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
     } else {
         4.0
     };
-    let emitter_uv = [
-        input.center_x_uv + dir.sin() * shift / aspect,
-        input.center_y_uv - dir.cos() * shift,
-    ];
+    let emitter_uv = [cx + dir.sin() * shift / aspect, cy - dir.cos() * shift];
     let axis = [-tilt.sin() * dir.sin(), tilt.sin() * dir.cos(), -tilt.cos()];
     let light_travel = [-dir.sin(), dir.cos()];
 
-    let opacity = input.opacity.clamp(0.0, 1.0);
     let surface_opacity = if input.surface_lighting { opacity } else { 0.0 };
-    let brightness_ev = input.brightness_ev.clamp(0.0, 2.5);
-    let wash_int = input.wash_intensity.clamp(0.0, 1.0);
     let light_energy = if mode == LIGHT_WASH {
         wash_int * wash_int
     } else {
@@ -173,7 +322,7 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
         gobo_mode,
         subject_plane_scale: plane,
         emitter_uv,
-        position_uv: [input.center_x_uv, input.center_y_uv],
+        position_uv: [cx, cy],
         axis,
         height: 2.0 * size,
         light_travel,
@@ -192,8 +341,8 @@ pub fn build_spotlight_uniforms(input: &SpotlightInput) -> SpotlightUniforms {
         },
         wash_blend: input.wash_blend.clamp(0, 2),
         coverage_full: input.coverage_full.clamp(0.0, 1.0),
-        light_color_lin: decode_rgb(input.light_color),
-        edge_color_lin: decode_rgb(input.edge_color),
+        light_color_lin: decode_rgb(light_color),
+        edge_color_lin: decode_rgb(edge_color),
         leaf_shadow_color_lin: decode_rgb(input.leaf_shadow_color),
         leaf_tint_lin: decode_rgb(input.leaf_tint),
         shadow_amount: input.shadow_amount.clamp(0.0, 1.0),
@@ -394,6 +543,10 @@ mod tests {
             rays_drift: 0.3,
             rays_opposing: 0.5,
             rays_fading: 0.3,
+            behavior_mode: 0,
+            behavior_speed: 1.0,
+            behavior_amount: 1.0,
+            behavior_phase: 0.0,
             time_sec: 1.25,
         });
         let len = (u.axis[0] * u.axis[0] + u.axis[1] * u.axis[1] + u.axis[2] * u.axis[2]).sqrt();
@@ -446,6 +599,10 @@ mod tests {
             rays_drift: 0.3,
             rays_opposing: 0.5,
             rays_fading: 0.3,
+            behavior_mode: 0,
+            behavior_speed: 1.0,
+            behavior_amount: 1.0,
+            behavior_phase: 0.0,
             time_sec: 0.0,
         };
         assert_eq!(build_spotlight_uniforms(&inp).gobo_mode, 2);
@@ -487,6 +644,63 @@ mod tests {
             let sum: f32 = p.weights.iter().sum();
             assert!((sum - 1.0).abs() < 1e-4, "spread={spread} sum={sum}");
             assert!(p.levels >= 2 && p.levels <= 4);
+        }
+    }
+
+    #[test]
+    fn all_nine_light_behaviors_produce_finite_modulated_uniforms() {
+        for bm in 0..=9 {
+            let u = build_spotlight_uniforms(&SpotlightInput {
+                light_mode: LIGHT_SPOTLIGHT,
+                canvas_w: 1920.0,
+                canvas_h: 1080.0,
+                center_x_uv: 0.5,
+                center_y_uv: 0.35,
+                radius_norm: 0.55,
+                direction_deg: 20.0,
+                tilt_deg: 30.0,
+                softness: 0.35,
+                falloff: 0.25,
+                brightness_ev: 0.6,
+                darkness: 1.5,
+                opacity: 1.0,
+                surface_lighting: true,
+                wash_intensity: 0.4,
+                wash_blend: 1,
+                coverage_full: 0.0,
+                light_color: [1.0, 0.95, 0.85],
+                edge_color: [1.0, 0.4, 0.2],
+                leaf_shadow_color: [0.5, 0.6, 0.8],
+                leaf_tint: [0.5, 0.75, 0.5],
+                subject_depth: 0.4,
+                shadow_amount: 0.0,
+                shadow_follow: true,
+                shadow_scale: 1.0,
+                shadow_distance: 0.04,
+                shadow_angle_deg: 135.0,
+                shadow_softness: 0.3,
+                gobo_scale: 1.0,
+                gobo_amount: 0.8,
+                slat_count: 10.0,
+                slat_open: 0.45,
+                slat_fan: 0.2,
+                caustic_speed: 1.0,
+                rays_amount: 0.5,
+                rays_width: 0.35,
+                rays_detail: 0.8,
+                rays_speed: 0.2,
+                rays_drift: 0.3,
+                rays_opposing: 0.5,
+                rays_fading: 0.3,
+                behavior_mode: bm,
+                behavior_speed: 1.2,
+                behavior_amount: 1.0,
+                behavior_phase: 0.5,
+                time_sec: 1.75,
+            });
+            assert!(u.position_uv[0].is_finite() && u.position_uv[1].is_finite());
+            assert!(u.light_opacity.is_finite() && u.brightness_ev.is_finite());
+            assert!(u.light_color_lin.iter().all(|c| c.is_finite()));
         }
     }
 }

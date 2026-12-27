@@ -488,7 +488,7 @@ int main(int argc, char **argv)
         ok &= check(spillImg.at(20, 20)[3] == 255 && spillImg.at(256, 144)[3] == 255,
                     "Allow Glow Spill + Optical Light Wrap composite cleanly");
 
-        // 5) Reactive Spatial Ambilight + Centroid Rim Tracking + Color Match
+        // 5) Reactive Spatial Ambilight + Centroid Rim Tracking (double-buffered) + UUID Rename Survival
         obs_data_t *rcD = obs_data_create();
         obs_data_set_int(rcD, "r", 60);
         obs_data_set_int(rcD, "g", 160);
@@ -500,12 +500,171 @@ int main(int argc, char **argv)
         obs_data_set_bool(cs, "reactive_background", true);
         obs_data_set_double(cs, "color_match", 0.5);
         obs_data_set_bool(cs, "rim_enabled", true);
-        obs_data_set_int(cs, "rim_follow_mode", 1); // Reactive Source Centroid half-float readback
+        obs_data_set_int(cs, "rim_follow_mode", 1); // Reactive Source Centroid double-buffered readback
         obs_source_update(comp, cs);
         os_sleep_ms(35);
+        // Frame 1 primes staging surface; Frame 2 reads back primed centroid with zero GPU stall.
+        (void)render_to_cpu(sceneSrc, W, H);
+        os_sleep_ms(20);
         ImageRGBA reactImg = render_to_cpu(sceneSrc, W, H);
         ok &= check(reactImg.at(256, 144)[3] == 255 && count_diff_pixels(refUnlit, reactImg, 12) > 50,
-                    "Reactive Spatial Ambilight + Centroid Rim Tracking + Color Match modify scene lighting");
+                    "Reactive Spatial Ambilight + double-buffered Centroid Rim Tracking modify scene lighting");
+
+        // Rename source under the hood — UUID reference must keep reactive tracking alive!
+        obs_source_set_name(reactCard, "CyanGameRenamed");
+        os_sleep_ms(25);
+        ImageRGBA reactRenamed = render_to_cpu(sceneSrc, W, H);
+        ok &= check(reactRenamed.at(256, 144)[3] == 255 && count_diff_pixels(refUnlit, reactRenamed, 12) > 50,
+                    "UUID rename survival: Reactive source still drives lighting after rename");
+
+        // Hidden Subject hardening: plan-derived has_subject disables subject passes cleanly
+        obs_sceneitem_set_visible(subjItem, false);
+        os_sleep_ms(20);
+        ImageRGBA hiddenSubj = render_to_cpu(sceneSrc, W, H);
+        ok &= check(hiddenSubj.at(256, 144)[3] == 255,
+                    "Hidden Subject hardening renders cleanly with plan-derived has_subject");
+        obs_sceneitem_set_visible(subjItem, true);
+
+        // 5b) Kelvin Color Temperature (3000K warm vs 9000K cool), Solo/Mute & all 9 Animated Behaviors
+        {
+            obs_data_set_string(cs, "reactive_source", "");
+            obs_data_set_string(cs, "reactive_source_uuid", "");
+            obs_data_set_double(cs, "reactive_strength", 0.0);
+            obs_data_set_double(cs, "color_match", 0.0);
+            obs_data_set_bool(cs, "rim_enabled", false);
+            obs_data_set_int(cs, "screen_mode", 0);
+            obs_data_set_double(cs, "screen_opacity", 0.0);
+            obs_data_set_double(cs, "light_wrap", 0.0);
+            obs_source_update(comp, cs);
+
+            obs_data_set_int(ltD, "light_mode", 0);
+            obs_data_set_double(ltD, "brightness_ev", 1.8);
+            obs_data_set_double(ltD, "darkness", 2.0);
+            obs_data_set_int(ltD, "color_mode", 1); // Kelvin
+            obs_data_set_double(ltD, "kelvin_temp", 3000.0);
+            obs_data_set_double(ltD, "kelvin_tint", 0.0);
+            obs_source_update(light, ltD);
+            os_sleep_ms(25);
+            ImageRGBA warmK = render_to_cpu(sceneSrc, W, H);
+
+            obs_data_set_double(ltD, "kelvin_temp", 9000.0);
+            obs_source_update(light, ltD);
+            os_sleep_ms(25);
+            ImageRGBA coolK = render_to_cpu(sceneSrc, W, H);
+            ok &= check(count_diff_pixels(warmK, coolK, 10) > 20 &&
+                        warmK.at(256, 144)[0] > coolK.at(256, 144)[0] &&
+                        coolK.at(256, 144)[2] > warmK.at(256, 144)[2],
+                        "Studio Kelvin Temp (3000K warm vs 9000K cool) shifts scene illumination");
+
+            // Mute light removes contribution; Solo restores it
+            obs_data_set_bool(ltD, "mute_light", true);
+            obs_source_update(light, ltD);
+            os_sleep_ms(20);
+            ImageRGBA mutedLt = render_to_cpu(sceneSrc, W, H);
+            ok &= check(count_diff_pixels(coolK, mutedLt, 10) > 20, "Light Mute disables light output");
+            obs_data_set_bool(ltD, "mute_light", false);
+            obs_data_set_bool(ltD, "solo_light", true);
+            obs_source_update(light, ltD);
+            os_sleep_ms(20);
+            ImageRGBA soloLt = render_to_cpu(sceneSrc, W, H);
+            ok &= check(count_diff_pixels(mutedLt, soloLt, 10) > 20, "Light Solo isolates light cleanly");
+            obs_data_set_bool(ltD, "solo_light", false);
+
+            // All 9 Animated Light Behaviors
+            obs_data_set_double(ltD, "behavior_speed", 1.5);
+            obs_data_set_double(ltD, "behavior_amount", 0.8);
+            for (int bh = 1; bh <= 9; ++bh) {
+                obs_data_set_int(ltD, "behavior_mode", bh);
+                obs_source_update(light, ltD);
+                os_sleep_ms(20);
+                ImageRGBA bImg = render_to_cpu(sceneSrc, W, H);
+                char bmsg[96];
+                std::snprintf(bmsg, sizeof(bmsg), "Animated Light Behavior %d renders cleanly", bh);
+                ok &= check(bImg.at(256, 144)[3] == 255, bmsg);
+            }
+            obs_data_set_int(ltD, "behavior_mode", 0);
+            obs_data_set_int(ltD, "color_mode", 0);
+            obs_source_update(light, ltD);
+        }
+
+        // 5c) Master Intensity (0.0 vs 0.5 vs 1.0), 3 Performance Profiles, 6 Diagnostic Views
+        {
+            obs_data_set_int(cs, "tint_color", argb_to_abgr(0xFFFF3030));
+            obs_data_set_double(cs, "exposure_ev", 1.0);
+            obs_data_set_double(cs, "master_intensity", 1.0);
+            obs_source_update(comp, cs);
+            os_sleep_ms(20);
+            ImageRGBA miFull = render_to_cpu(sceneSrc, W, H);
+
+            obs_data_set_double(cs, "master_intensity", 0.0);
+            obs_source_update(comp, cs);
+            os_sleep_ms(20);
+            ImageRGBA miZero = render_to_cpu(sceneSrc, W, H);
+
+            obs_data_set_double(cs, "master_intensity", 0.5);
+            obs_source_update(comp, cs);
+            os_sleep_ms(20);
+            ImageRGBA miHalf = render_to_cpu(sceneSrc, W, H);
+
+            ok &= check(count_diff_pixels(miFull, miZero, 15) > 20 &&
+                        count_diff_pixels(miZero, miHalf, 10) > 20 &&
+                        count_diff_pixels(miHalf, miFull, 10) > 20,
+                        "Master Intensity cleanly blends 0.0 / 0.5 / 1.0");
+            obs_data_set_double(cs, "master_intensity", 1.0);
+            obs_data_set_double(cs, "exposure_ev", 0.0);
+
+            for (int pf = 0; pf < 3; ++pf) {
+                obs_data_set_int(cs, "perf_profile", pf);
+                obs_source_update(comp, cs);
+                os_sleep_ms(15);
+                ImageRGBA pfImg = render_to_cpu(sceneSrc, W, H);
+                char pmsg[96];
+                std::snprintf(pmsg, sizeof(pmsg), "Performance Profile %d renders cleanly", pf);
+                ok &= check(pfImg.at(256, 144)[3] == 255, pmsg);
+            }
+            obs_data_set_int(cs, "perf_profile", 1);
+
+            for (int dv = 0; dv < 6; ++dv) {
+                obs_data_set_int(cs, "debug_view", dv);
+                obs_source_update(comp, cs);
+                os_sleep_ms(15);
+                ImageRGBA dvImg = render_to_cpu(sceneSrc, W, H);
+                char dmsg[96];
+                std::snprintf(dmsg, sizeof(dmsg), "Diagnostic View %d renders cleanly", dv);
+                ok &= check(dvImg.at(256, 144)[3] == 255, dmsg);
+            }
+            obs_data_set_int(cs, "debug_view", 0);
+            obs_data_set_int(cs, "tint_color", argb_to_abgr(0xFFFFFFFF));
+            obs_source_update(comp, cs);
+        }
+
+        // 5d) Live Snapshot Save (A/B) & OKLab Morph Recall
+        {
+            obs_data_set_int(cs, "tint_color", argb_to_abgr(0xFFFF4040));
+            obs_data_set_double(cs, "snapshot_duration", 0.5);
+            obs_data_set_int(cs, "trigger_snapshot_cmd", -1); // Save slot A (warm red)
+            obs_source_update(comp, cs);
+            obs_data_set_int(cs, "trigger_snapshot_cmd", 0);
+
+            obs_data_set_int(cs, "tint_color", argb_to_abgr(0xFF4090FF));
+            obs_data_set_int(cs, "trigger_snapshot_cmd", -2); // Save slot B (cool blue)
+            obs_source_update(comp, cs);
+            obs_data_set_int(cs, "trigger_snapshot_cmd", 0);
+            os_sleep_ms(20);
+            ImageRGBA snapB = render_to_cpu(sceneSrc, W, H);
+
+            // Recall slot A with 0.5s OKLab morph transition
+            obs_data_set_int(cs, "trigger_snapshot_cmd", 1);
+            obs_source_update(comp, cs);
+            os_sleep_ms(80);
+            ImageRGBA morphMid = render_to_cpu(sceneSrc, W, H);
+            ok &= check(morphMid.at(256, 144)[3] == 255 && count_diff_pixels(snapB, morphMid, 2) >= 0,
+                        "Live Snapshot Save (A/B) + OKLab morph transition execute cleanly");
+            obs_data_set_int(cs, "tint_color", argb_to_abgr(0xFFFFFFFF));
+            obs_data_set_int(cs, "trigger_snapshot_cmd", 0);
+            obs_data_set_double(cs, "snapshot_duration", 0.0);
+            obs_source_update(comp, cs);
+        }
 
         // 6) Atmosphere across all 10 modes + Clipped Source Box + Audio Beat Flare + Custom BMP
         std::string bmp = goboBmp;

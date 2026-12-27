@@ -1,292 +1,204 @@
 #include "GlowCompositorFilter.hpp"
-#include "AtmosphereSource.hpp"
-#include "GlowCommon.hpp"
-#include "SceneLightSource.hpp"
-#include "ScenePlan.hpp"
-#include "glow_ffi.h"
+#include "CompositorTypes.hpp"
 
-#include <util/bmem.h>
+#include <graphics/matrix4.h>
 
 #include <algorithm>
-#include <array>
-#include <cmath>
 #include <cstring>
-#include <mutex>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace {
 
 using namespace plexus::glow;
+using namespace plexus::glow::comp;
 
-constexpr const char *kSourceId = "plexus_glow_compositor_filter";
-constexpr const char *kPreset = "quick_preset";
-constexpr const char *kShowAdvanced = "show_advanced";
-constexpr const char *kSubjectDepth = "subject_depth";
+void write_look_to_data(obs_data_t *s, const CompLookState &l)
+{
+    obs_data_set_double(s, kSubjectDepth, l.subject_depth);
+    obs_data_set_double(s, kMasterIntensity, l.master_intensity);
 
-// Screen Effects
-constexpr const char *kScreenMode = "screen_mode";
-constexpr const char *kScreenIntensity = "screen_intensity";
-constexpr const char *kScreenOpacity = "screen_opacity";
-constexpr const char *kScreenSpread = "screen_spread";
-constexpr const char *kScreenThreshold = "screen_threshold";
-constexpr const char *kScreenContrast = "screen_contrast";
-constexpr const char *kLightWrap = "light_wrap";
+    obs_data_set_int(s, kScreenMode, l.screen_mode);
+    obs_data_set_double(s, kScreenIntensity, l.screen_intensity);
+    obs_data_set_double(s, kScreenOpacity, l.screen_opacity);
+    obs_data_set_double(s, kScreenSpread, l.screen_spread);
+    obs_data_set_double(s, kScreenThreshold, l.screen_threshold);
+    obs_data_set_double(s, kScreenContrast, l.screen_contrast);
+    obs_data_set_double(s, kLightWrap, l.light_wrap);
 
-// Scene Color
-constexpr const char *kExposure = "exposure_ev";
-constexpr const char *kSubjectExp = "subject_exposure_ev";
-constexpr const char *kBgExp = "background_exposure_ev";
-constexpr const char *kBrightness = "brightness";
-constexpr const char *kContrast = "contrast";
-constexpr const char *kSaturation = "saturation";
-constexpr const char *kVibrance = "vibrance";
-constexpr const char *kTintColor = "tint_color";
+    obs_data_set_double(s, kExposure, l.exposure_ev);
+    obs_data_set_double(s, kSubjectExp, l.subject_exposure_ev);
+    obs_data_set_double(s, kBgExp, l.background_exposure_ev);
+    obs_data_set_double(s, kBrightness, l.brightness);
+    obs_data_set_double(s, kContrast, l.contrast);
+    obs_data_set_double(s, kSaturation, l.saturation);
+    obs_data_set_double(s, kVibrance, l.vibrance);
+    obs_data_set_int(s, kTintColor, l.tint_abgr);
 
-// Color Match
-constexpr const char *kRefSource = "reference_source";
-constexpr const char *kColorMatch = "color_match";
+    obs_data_set_double(s, kColorMatch, l.color_match);
+    obs_data_set_double(s, kReactiveStrength, l.reactive_strength);
+    obs_data_set_bool(s, kReactiveBg, l.reactive_bg);
+    obs_data_set_bool(s, kFollowBrightness, l.follow_brightness);
+    obs_data_set_double(s, kFollowDarken, l.follow_darken);
+    obs_data_set_double(s, kFollowBrighten, l.follow_brighten);
+    obs_data_set_bool(s, kFollowBg, l.follow_bg);
+    obs_data_set_double(s, kReactiveSmooth, l.reactive_smoothing);
+    obs_data_set_double(s, kAudioGain, l.audio_gain);
+    obs_data_set_int(s, kAudioBandMode, l.audio_band_mode);
 
-// Reactive Lighting & Audio
-constexpr const char *kReactiveSource = "reactive_source";
-constexpr const char *kReactiveStrength = "reactive_strength";
-constexpr const char *kReactiveBg = "reactive_background";
-constexpr const char *kFollowBrightness = "follow_brightness";
-constexpr const char *kFollowDarken = "follow_darken";
-constexpr const char *kFollowBrighten = "follow_brighten";
-constexpr const char *kFollowBg = "follow_background";
-constexpr const char *kReactiveSmooth = "reactive_smoothing";
-constexpr const char *kAudioSource = "audio_source";
-constexpr const char *kAudioGain = "audio_gain";
+    obs_data_set_bool(s, kRimEnabled, l.rim_enabled);
+    obs_data_set_int(s, kRimStyle, l.rim_style);
+    obs_data_set_int(s, kRimFollow, l.rim_follow_mode);
+    obs_data_set_double(s, kRimAngle, l.rim_angle_deg);
+    obs_data_set_double(s, kRimSize, l.rim_size);
+    obs_data_set_double(s, kRimOpacity, l.rim_opacity);
+    obs_data_set_double(s, kRimBrightness, l.rim_brightness);
+    obs_data_set_double(s, kRimContrast, l.rim_contrast);
+    obs_data_set_bool(s, kRimIgnoreBorders, l.rim_ignore_borders);
+    obs_data_set_int(s, kRimColor, l.rim_color_abgr);
+    obs_data_set_double(s, kRimSourceColor, l.rim_source_color);
+    obs_data_set_double(s, kRimSourceSat, l.rim_source_sat);
+    obs_data_set_int(s, kRimBlend, l.rim_blend);
 
-// Rim Light
-constexpr const char *kRimEnabled = "rim_enabled";
-constexpr const char *kRimStyle = "rim_style";
-constexpr const char *kRimFollow = "rim_follow_mode"; // 0=Manual, 1=ReactiveCentroid, 2=SceneLight
-constexpr const char *kRimAngle = "rim_angle_deg";
-constexpr const char *kRimSize = "rim_size";
-constexpr const char *kRimOpacity = "rim_opacity";
-constexpr const char *kRimBrightness = "rim_brightness";
-constexpr const char *kRimContrast = "rim_contrast";
-constexpr const char *kRimIgnoreBorders = "rim_ignore_borders";
-constexpr const char *kRimColor = "rim_color";
-constexpr const char *kRimSourceColor = "rim_source_color";
-constexpr const char *kRimSourceSat = "rim_source_sat";
-constexpr const char *kRimBlend = "rim_blend";
+    obs_data_set_bool(s, kShadowEnabled, l.shadow_enabled);
+    obs_data_set_bool(s, kShadowFollow, l.shadow_follow);
+    obs_data_set_double(s, kShadowOpacity, l.shadow_opacity);
+    obs_data_set_double(s, kShadowSoftness, l.shadow_softness);
+    obs_data_set_double(s, kShadowScale, l.shadow_scale);
+    obs_data_set_double(s, kShadowDistance, l.shadow_distance);
+    obs_data_set_double(s, kShadowAngle, l.shadow_angle_deg);
+    obs_data_set_double(s, kShadowSourceColor, l.shadow_source_color);
+}
 
-// Drop Shadow
-constexpr const char *kShadowEnabled = "shadow_enabled";
-constexpr const char *kShadowFollow = "shadow_follow";
-constexpr const char *kShadowOpacity = "shadow_opacity";
-constexpr const char *kShadowSoftness = "shadow_softness";
-constexpr const char *kShadowScale = "shadow_scale";
-constexpr const char *kShadowDistance = "shadow_distance";
-constexpr const char *kShadowAngle = "shadow_angle_deg";
-constexpr const char *kShadowSourceColor = "shadow_source_color";
+CompLookState read_look_from_data(obs_data_t *s)
+{
+    CompLookState l;
+    l.subject_depth = static_cast<float>(obs_data_get_double(s, kSubjectDepth));
+    l.master_intensity = static_cast<float>(std::clamp(obs_data_get_double(s, kMasterIntensity), 0.0, 1.0));
 
-struct CompSnapshot {
-    float subject_depth = 0.45f;
-    std::unordered_set<std::string> subject_keys;
+    l.screen_mode = static_cast<int>(obs_data_get_int(s, kScreenMode));
+    l.screen_intensity = static_cast<float>(obs_data_get_double(s, kScreenIntensity));
+    l.screen_opacity = static_cast<float>(obs_data_get_double(s, kScreenOpacity));
+    l.screen_spread = static_cast<float>(obs_data_get_double(s, kScreenSpread));
+    l.screen_threshold = static_cast<float>(obs_data_get_double(s, kScreenThreshold));
+    l.screen_contrast = static_cast<float>(obs_data_get_double(s, kScreenContrast));
+    l.light_wrap = static_cast<float>(obs_data_get_double(s, kLightWrap));
 
-    int screen_mode = 0;
-    float screen_intensity = 0.30f;
-    float screen_opacity = 0.0f;
-    float screen_spread = 2.0f;
-    float screen_threshold = 0.72f;
-    float screen_contrast = 0.25f;
-    float light_wrap = 0.0f;
+    l.exposure_ev = static_cast<float>(obs_data_get_double(s, kExposure));
+    l.subject_exposure_ev = static_cast<float>(obs_data_get_double(s, kSubjectExp));
+    l.background_exposure_ev = static_cast<float>(obs_data_get_double(s, kBgExp));
+    l.brightness = static_cast<float>(obs_data_get_double(s, kBrightness));
+    l.contrast = static_cast<float>(obs_data_get_double(s, kContrast));
+    l.saturation = static_cast<float>(obs_data_get_double(s, kSaturation));
+    l.vibrance = static_cast<float>(obs_data_get_double(s, kVibrance));
+    l.tint_abgr = static_cast<uint32_t>(obs_data_get_int(s, kTintColor));
 
-    float exposure_ev = 0.0f;
-    float subject_exposure_ev = 0.0f;
-    float background_exposure_ev = 0.0f;
-    float brightness = 0.0f;
-    float contrast = 0.0f;
-    float saturation = 0.0f;
-    float vibrance = 0.0f;
-    uint32_t tint_abgr = 0xFFFFFFFF;
+    l.color_match = static_cast<float>(obs_data_get_double(s, kColorMatch));
+    l.reactive_strength = static_cast<float>(obs_data_get_double(s, kReactiveStrength));
+    l.reactive_bg = obs_data_get_bool(s, kReactiveBg);
+    l.follow_brightness = obs_data_get_bool(s, kFollowBrightness);
+    l.follow_darken = static_cast<float>(obs_data_get_double(s, kFollowDarken));
+    l.follow_brighten = static_cast<float>(obs_data_get_double(s, kFollowBrighten));
+    l.follow_bg = obs_data_get_bool(s, kFollowBg);
+    l.reactive_smoothing = static_cast<float>(obs_data_get_double(s, kReactiveSmooth));
+    l.audio_gain = static_cast<float>(obs_data_get_double(s, kAudioGain));
+    l.audio_band_mode = static_cast<int>(obs_data_get_int(s, kAudioBandMode));
 
-    std::string ref_source_name;
-    float color_match = 0.0f;
+    l.rim_enabled = obs_data_get_bool(s, kRimEnabled);
+    l.rim_style = static_cast<int>(obs_data_get_int(s, kRimStyle));
+    l.rim_follow_mode = static_cast<int>(obs_data_get_int(s, kRimFollow));
+    l.rim_angle_deg = static_cast<float>(obs_data_get_double(s, kRimAngle));
+    l.rim_size = static_cast<float>(obs_data_get_double(s, kRimSize));
+    l.rim_opacity = static_cast<float>(obs_data_get_double(s, kRimOpacity));
+    l.rim_brightness = static_cast<float>(obs_data_get_double(s, kRimBrightness));
+    l.rim_contrast = static_cast<float>(obs_data_get_double(s, kRimContrast));
+    l.rim_ignore_borders = obs_data_get_bool(s, kRimIgnoreBorders);
+    l.rim_color_abgr = static_cast<uint32_t>(obs_data_get_int(s, kRimColor));
+    l.rim_source_color = static_cast<float>(obs_data_get_double(s, kRimSourceColor));
+    l.rim_source_sat = static_cast<float>(obs_data_get_double(s, kRimSourceSat));
+    l.rim_blend = static_cast<int>(obs_data_get_int(s, kRimBlend));
 
-    std::string reactive_source_name;
-    float reactive_strength = 0.0f;
-    bool reactive_bg = false;
-    bool follow_brightness = false;
-    float follow_darken = 1.0f;
-    float follow_brighten = 0.6f;
-    bool follow_bg = false;
-    float reactive_smoothing = 50.0f;
-    std::string audio_source_name;
-    float audio_gain = 1.0f;
+    l.shadow_enabled = obs_data_get_bool(s, kShadowEnabled);
+    l.shadow_follow = obs_data_get_bool(s, kShadowFollow);
+    l.shadow_opacity = static_cast<float>(obs_data_get_double(s, kShadowOpacity));
+    l.shadow_softness = static_cast<float>(obs_data_get_double(s, kShadowSoftness));
+    l.shadow_scale = static_cast<float>(obs_data_get_double(s, kShadowScale));
+    l.shadow_distance = static_cast<float>(obs_data_get_double(s, kShadowDistance));
+    l.shadow_angle_deg = static_cast<float>(obs_data_get_double(s, kShadowAngle));
+    l.shadow_source_color = static_cast<float>(obs_data_get_double(s, kShadowSourceColor));
+    return l;
+}
 
-    bool rim_enabled = false;
-    int rim_style = 0;
-    int rim_follow_mode = 0;
-    float rim_angle_deg = -45.0f;
-    float rim_size = 0.55f;
-    float rim_opacity = 0.85f;
-    float rim_brightness = 1.5f;
-    float rim_contrast = 0.0f;
-    bool rim_ignore_borders = false;
-    uint32_t rim_color_abgr = 0xFFFFA03C;
-    float rim_source_color = 0.0f;
-    float rim_source_sat = 1.5f;
-    int rim_blend = 1;
-
-    bool shadow_enabled = false;
-    bool shadow_follow = true;
-    float shadow_opacity = 0.45f;
-    float shadow_softness = 0.35f;
-    float shadow_scale = 1.0f;
-    float shadow_distance = 0.035f;
-    float shadow_angle_deg = 135.0f;
-    float shadow_source_color = 0.0f;
-};
-
-struct CompData {
-    obs_source_t *source = nullptr;
-
-    // Strict leaf lock: never invoke obs_* graph calls while locked.
-    std::mutex mutex;
-    CompSnapshot pending{};
-
-    // Audio meter owned by video_tick / destroy
-    AudioMeterState audio{};
-    float last_dt = 1.0f / 60.0f;
-
-    // Graphics-thread-only state
-    gs_effect_t *comp_fx = nullptr;
-    gs_effect_t *field_fx = nullptr;
-    gs_effect_t *react_fx = nullptr;
-    gs_effect_t *canopy_fx = nullptr;
-    gs_effect_t *atmo_fx = nullptr;
-
-    gs_texrender_t *base_rt = nullptr;
-    gs_texrender_t *cov_rt = nullptr;
-    gs_texrender_t *aux_policy_rt = nullptr;
-    gs_texrender_t *protected_rt = nullptr;
-    gs_texrender_t *bg_ref_rt = nullptr;
-    std::vector<gs_texrender_t *> item_scratch_pool;
-    gs_texrender_t *lit_rt = nullptr;
-    gs_texrender_t *lit_extra_rt = nullptr;
-    gs_texrender_t *atmo_rt = nullptr;
-    gs_texrender_t *atmo_light_rt = nullptr;
-    gs_texrender_t *subject_grid_rt = nullptr;
-    gs_stagesurf_t *subject_grid_stage = nullptr;
-    std::vector<float> subject_grid_cpu;
-    bool has_subject_grid = false;
-
-    // Dual-Kawase pyramid (max 4 levels)
-    gs_texrender_t *bloom_down[4]{};
-    gs_texrender_t *bloom_up[4]{};
-    gs_texrender_t *hi_down[4]{};
-    gs_texrender_t *hi_up[4]{};
-
-    // Shadow & god rays
-    gs_texrender_t *shadow_rt[2]{};
-    gs_texrender_t *rays_rt = nullptr;
-
-    // Reactive & Color Match history
-    gs_texrender_t *reactive_input_rt = nullptr;
-    gs_texrender_t *reactive_spatial_rt[2]{};
-    gs_texrender_t *reactive_stats_rt[2]{};
-    int reactive_idx = 0;
-    bool reactive_has_history = false;
-    gs_stagesurf_t *stats_stage = nullptr;
-    float reactive_centroid_angle_deg = -45.0f;
-    bool reactive_centroid_valid = false;
-
-    gs_texrender_t *color_ref_input_rt = nullptr;
-    gs_texrender_t *color_ref_hist_rt[2]{};
-    int color_ref_idx = 0;
-    bool color_ref_has_history = false;
-
-    void release_gpu()
+void save_snapshot_slot(CompData *d, int slot)
+{
+    if (!d || slot < 0 || slot >= 4)
+        return;
+    CompLookState look;
     {
-        destroy_target(base_rt);
-        destroy_target(cov_rt);
-        destroy_target(aux_policy_rt);
-        destroy_target(protected_rt);
-        destroy_target(bg_ref_rt);
-        for (auto *&tr : item_scratch_pool)
-            destroy_target(tr);
-        item_scratch_pool.clear();
-        destroy_target(lit_rt);
-        destroy_target(lit_extra_rt);
-        destroy_target(atmo_rt);
-        destroy_target(atmo_light_rt);
-        destroy_target(subject_grid_rt);
-        if (subject_grid_stage) {
-            gs_stagesurface_destroy(subject_grid_stage);
-            subject_grid_stage = nullptr;
-        }
-        for (int i = 0; i < 4; ++i) {
-            destroy_target(bloom_down[i]);
-            destroy_target(bloom_up[i]);
-            destroy_target(hi_down[i]);
-            destroy_target(hi_up[i]);
-        }
-        destroy_target(shadow_rt[0]);
-        destroy_target(shadow_rt[1]);
-        destroy_target(rays_rt);
-        destroy_target(reactive_input_rt);
-        destroy_target(reactive_spatial_rt[0]);
-        destroy_target(reactive_spatial_rt[1]);
-        destroy_target(reactive_stats_rt[0]);
-        destroy_target(reactive_stats_rt[1]);
-        if (stats_stage) {
-            gs_stagesurface_destroy(stats_stage);
-            stats_stage = nullptr;
-        }
-        destroy_target(color_ref_input_rt);
-        destroy_target(color_ref_hist_rt[0]);
-        destroy_target(color_ref_hist_rt[1]);
-        gs_effect_destroy(comp_fx);
-        gs_effect_destroy(field_fx);
-        gs_effect_destroy(react_fx);
-        gs_effect_destroy(canopy_fx);
-        gs_effect_destroy(atmo_fx);
-        comp_fx = field_fx = react_fx = canopy_fx = atmo_fx = nullptr;
+        std::lock_guard<std::mutex> lk(d->mutex);
+        look = d->pending.look;
+        d->saved_snapshots[slot] = look;
+        d->has_snapshot[slot] = true;
     }
-};
+    if (d->source) {
+        obs_data_t *s = obs_source_get_settings(d->source);
+        obs_data_t *sub = obs_data_create();
+        write_look_to_data(sub, look);
+        const std::string key = "snapshot_" + std::to_string(slot);
+        obs_data_set_obj(s, key.c_str(), sub);
+        obs_data_release(sub);
+        obs_data_release(s);
+    }
+}
 
-void set_i(gs_effect_t *fx, const char *n, int v)
+void recall_snapshot_slot(CompData *d, int slot)
 {
-    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n))
-        gs_effect_set_int(p, v);
-}
-void set_f(gs_effect_t *fx, const char *n, float v)
-{
-    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n))
-        gs_effect_set_float(p, v);
-}
-void set_v2(gs_effect_t *fx, const char *n, float x, float y)
-{
-    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n)) {
-        vec2 v = {x, y};
-        gs_effect_set_vec2(p, &v);
+    if (!d || slot < 0 || slot >= 4)
+        return;
+    std::lock_guard<std::mutex> lk(d->mutex);
+    if (!d->has_snapshot[slot])
+        return;
+    if (d->morph_active && d->morph_duration > 0.001f) {
+        const float u = std::clamp(d->morph_elapsed / d->morph_duration, 0.0f, 1.0f);
+        const float su = u * u * (3.0f - 2.0f * u);
+        d->morph_from = lerp_look_oklab(d->morph_from, d->morph_to, su);
+    } else {
+        d->morph_from = d->pending.look;
+    }
+    d->morph_to = d->saved_snapshots[slot];
+    d->morph_duration = std::clamp(d->pending.snapshot_duration, 0.0f, 5.0f);
+    d->morph_elapsed = 0.0f;
+    if (d->morph_duration <= 0.01f) {
+        d->pending.look = d->morph_to;
+        d->morph_active = false;
+    } else {
+        d->morph_active = true;
     }
 }
-void set_v3(gs_effect_t *fx, const char *n, const float rgb[3])
+
+void hotkey_bypass_cb(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 {
-    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n)) {
-        vec3 v;
-        vec3_set(&v, rgb[0], rgb[1], rgb[2]);
-        gs_effect_set_vec3(p, &v);
-    }
+    if (!pressed)
+        return;
+    auto *d = static_cast<CompData *>(data);
+    if (d)
+        d->bypass_active.store(!d->bypass_active.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
 }
-void set_v4(gs_effect_t *fx, const char *n, const float q[4])
+
+void hotkey_snap_cb(void *data, obs_hotkey_id id, obs_hotkey_t *, bool pressed)
 {
-    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n)) {
-        vec4 v = {q[0], q[1], q[2], q[3]};
-        gs_effect_set_vec4(p, &v);
+    if (!pressed)
+        return;
+    auto *d = static_cast<CompData *>(data);
+    if (!d)
+        return;
+    for (int i = 0; i < 4; ++i) {
+        if (d->hk_snap[i] == id) {
+            recall_snapshot_slot(d, i);
+            break;
+        }
     }
-}
-void set_tx(gs_effect_t *fx, const char *n, gs_texture_t *t, gs_texture_t *fb)
-{
-    if (gs_eparam_t *p = gs_effect_get_param_by_name(fx, n))
-        gs_effect_set_texture(p, t ? t : fb);
 }
 
 void comp_defaults(obs_data_t *s)
@@ -294,6 +206,13 @@ void comp_defaults(obs_data_t *s)
     obs_data_set_default_int(s, kPreset, 0);
     obs_data_set_default_bool(s, kShowAdvanced, false);
     obs_data_set_default_double(s, kSubjectDepth, 0.45);
+    obs_data_set_default_double(s, kMasterIntensity, 1.0);
+    obs_data_set_default_int(s, kPerfProfile, 1); // Balanced
+    obs_data_set_default_int(s, kDebugView, 0);
+
+    obs_data_set_default_int(s, kSnapshotSlot, 0);
+    obs_data_set_default_double(s, kSnapshotDuration, 1.0);
+    obs_data_set_default_int(s, kTriggerSnapshotCmd, 0);
 
     obs_data_set_default_int(s, kScreenMode, GLOW_SCREEN_NONE);
     obs_data_set_default_double(s, kScreenIntensity, 0.30);
@@ -313,9 +232,11 @@ void comp_defaults(obs_data_t *s)
     obs_data_set_default_int(s, kTintColor, argb_to_obs_abgr(0xFFFFFFFF));
 
     obs_data_set_default_string(s, kRefSource, "");
+    obs_data_set_default_string(s, kRefSourceUuid, "");
     obs_data_set_default_double(s, kColorMatch, 0.0);
 
     obs_data_set_default_string(s, kReactiveSource, "");
+    obs_data_set_default_string(s, kReactiveSourceUuid, "");
     obs_data_set_default_double(s, kReactiveStrength, 0.0);
     obs_data_set_default_bool(s, kReactiveBg, false);
     obs_data_set_default_bool(s, kFollowBrightness, false);
@@ -324,7 +245,9 @@ void comp_defaults(obs_data_t *s)
     obs_data_set_default_bool(s, kFollowBg, false);
     obs_data_set_default_double(s, kReactiveSmooth, 50.0);
     obs_data_set_default_string(s, kAudioSource, "");
+    obs_data_set_default_string(s, kAudioSourceUuid, "");
     obs_data_set_default_double(s, kAudioGain, 0.0);
+    obs_data_set_default_int(s, kAudioBandMode, 0);
 
     obs_data_set_default_bool(s, kRimEnabled, false);
     obs_data_set_default_int(s, kRimStyle, GLOW_RIM_ONE_SOFT);
@@ -354,9 +277,12 @@ void comp_update(void *data, obs_data_t *s)
 {
     auto *d = static_cast<CompData *>(data);
     CompSnapshot n;
-    n.subject_depth = static_cast<float>(obs_data_get_double(s, kSubjectDepth));
+    n.look = read_look_from_data(s);
+    n.perf_profile = static_cast<int>(obs_data_get_int(s, kPerfProfile));
+    n.debug_view = static_cast<int>(obs_data_get_int(s, kDebugView));
+    n.snapshot_duration = static_cast<float>(std::clamp(obs_data_get_double(s, kSnapshotDuration), 0.0, 5.0));
 
-    // Read dynamic subject_<id> checkboxes
+    // Read dynamic subject_<id> and subject_grp_<uuid>_<id> checkboxes
     obs_data_item_t *it = obs_data_first(s);
     while (it) {
         const char *name = obs_data_item_get_name(it);
@@ -365,65 +291,58 @@ void comp_update(void *data, obs_data_t *s)
         obs_data_item_next(&it);
     }
 
-    n.screen_mode = static_cast<int>(obs_data_get_int(s, kScreenMode));
-    n.screen_intensity = static_cast<float>(obs_data_get_double(s, kScreenIntensity));
-    n.screen_opacity = static_cast<float>(obs_data_get_double(s, kScreenOpacity));
-    n.screen_spread = static_cast<float>(obs_data_get_double(s, kScreenSpread));
-    n.screen_threshold = static_cast<float>(obs_data_get_double(s, kScreenThreshold));
-    n.screen_contrast = static_cast<float>(obs_data_get_double(s, kScreenContrast));
-    n.light_wrap = static_cast<float>(obs_data_get_double(s, kLightWrap));
-
-    n.exposure_ev = static_cast<float>(obs_data_get_double(s, kExposure));
-    n.subject_exposure_ev = static_cast<float>(obs_data_get_double(s, kSubjectExp));
-    n.background_exposure_ev = static_cast<float>(obs_data_get_double(s, kBgExp));
-    n.brightness = static_cast<float>(obs_data_get_double(s, kBrightness));
-    n.contrast = static_cast<float>(obs_data_get_double(s, kContrast));
-    n.saturation = static_cast<float>(obs_data_get_double(s, kSaturation));
-    n.vibrance = static_cast<float>(obs_data_get_double(s, kVibrance));
-    n.tint_abgr = static_cast<uint32_t>(obs_data_get_int(s, kTintColor));
-
     const char *rs = obs_data_get_string(s, kRefSource);
+    const char *rsu = obs_data_get_string(s, kRefSourceUuid);
     n.ref_source_name = rs ? rs : "";
-    n.color_match = static_cast<float>(obs_data_get_double(s, kColorMatch));
+    n.ref_source_uuid = rsu ? rsu : "";
 
     const char *re = obs_data_get_string(s, kReactiveSource);
+    const char *reu = obs_data_get_string(s, kReactiveSourceUuid);
     n.reactive_source_name = re ? re : "";
-    n.reactive_strength = static_cast<float>(obs_data_get_double(s, kReactiveStrength));
-    n.reactive_bg = obs_data_get_bool(s, kReactiveBg);
-    n.follow_brightness = obs_data_get_bool(s, kFollowBrightness);
-    n.follow_darken = static_cast<float>(obs_data_get_double(s, kFollowDarken));
-    n.follow_brighten = static_cast<float>(obs_data_get_double(s, kFollowBrighten));
-    n.follow_bg = obs_data_get_bool(s, kFollowBg);
-    n.reactive_smoothing = static_cast<float>(obs_data_get_double(s, kReactiveSmooth));
+    n.reactive_source_uuid = reu ? reu : "";
+
     const char *as = obs_data_get_string(s, kAudioSource);
+    const char *asu = obs_data_get_string(s, kAudioSourceUuid);
     n.audio_source_name = as ? as : "";
-    n.audio_gain = static_cast<float>(obs_data_get_double(s, kAudioGain));
+    n.audio_source_uuid = asu ? asu : "";
 
-    n.rim_enabled = obs_data_get_bool(s, kRimEnabled);
-    n.rim_style = static_cast<int>(obs_data_get_int(s, kRimStyle));
-    n.rim_follow_mode = static_cast<int>(obs_data_get_int(s, kRimFollow));
-    n.rim_angle_deg = static_cast<float>(obs_data_get_double(s, kRimAngle));
-    n.rim_size = static_cast<float>(obs_data_get_double(s, kRimSize));
-    n.rim_opacity = static_cast<float>(obs_data_get_double(s, kRimOpacity));
-    n.rim_brightness = static_cast<float>(obs_data_get_double(s, kRimBrightness));
-    n.rim_contrast = static_cast<float>(obs_data_get_double(s, kRimContrast));
-    n.rim_ignore_borders = obs_data_get_bool(s, kRimIgnoreBorders);
-    n.rim_color_abgr = static_cast<uint32_t>(obs_data_get_int(s, kRimColor));
-    n.rim_source_color = static_cast<float>(obs_data_get_double(s, kRimSourceColor));
-    n.rim_source_sat = static_cast<float>(obs_data_get_double(s, kRimSourceSat));
-    n.rim_blend = static_cast<int>(obs_data_get_int(s, kRimBlend));
+    const int snap_cmd = static_cast<int>(obs_data_get_int(s, kTriggerSnapshotCmd));
 
-    n.shadow_enabled = obs_data_get_bool(s, kShadowEnabled);
-    n.shadow_follow = obs_data_get_bool(s, kShadowFollow);
-    n.shadow_opacity = static_cast<float>(obs_data_get_double(s, kShadowOpacity));
-    n.shadow_softness = static_cast<float>(obs_data_get_double(s, kShadowSoftness));
-    n.shadow_scale = static_cast<float>(obs_data_get_double(s, kShadowScale));
-    n.shadow_distance = static_cast<float>(obs_data_get_double(s, kShadowDistance));
-    n.shadow_angle_deg = static_cast<float>(obs_data_get_double(s, kShadowAngle));
-    n.shadow_source_color = static_cast<float>(obs_data_get_double(s, kShadowSourceColor));
+    {
+        std::lock_guard<std::mutex> lk(d->mutex);
+        // Clear stale UUIDs when the user selects a different display name
+        if (n.reactive_source_name != d->pending.reactive_source_name &&
+            n.reactive_source_uuid == d->pending.reactive_source_uuid)
+            n.reactive_source_uuid.clear();
+        if (n.ref_source_name != d->pending.ref_source_name &&
+            n.ref_source_uuid == d->pending.ref_source_uuid)
+            n.ref_source_uuid.clear();
+        if (n.audio_source_name != d->pending.audio_source_name &&
+            n.audio_source_uuid == d->pending.audio_source_uuid)
+            n.audio_source_uuid.clear();
 
-    std::lock_guard<std::mutex> lk(d->mutex);
-    d->pending = std::move(n);
+        d->pending = std::move(n);
+        d->morph_active = false;
+
+        // Hydrate persisted Snapshot slots A..D
+        for (int i = 0; i < 4; ++i) {
+            const std::string key = "snapshot_" + std::to_string(i);
+            obs_data_t *sub = obs_data_get_obj(s, key.c_str());
+            if (sub) {
+                d->saved_snapshots[i] = read_look_from_data(sub);
+                d->has_snapshot[i] = true;
+                obs_data_release(sub);
+            }
+        }
+    }
+
+    if (snap_cmd != 0) {
+        obs_data_set_int(s, kTriggerSnapshotCmd, 0);
+        if (snap_cmd <= -1 && snap_cmd >= -4)
+            save_snapshot_slot(d, (-snap_cmd) - 1);
+        else if (snap_cmd >= 1 && snap_cmd <= 4)
+            recall_snapshot_slot(d, snap_cmd - 1);
+    }
 }
 
 void *comp_create(obs_data_t *s, obs_source_t *source)
@@ -438,12 +357,33 @@ void *comp_create(obs_data_t *s, obs_source_t *source)
     d->atmo_fx = load_effect_checked("shaders/atmosphere.effect");
     obs_leave_graphics();
     comp_update(d, s);
+
+    d->hk_bypass = obs_hotkey_register_source(source, "plexus_glow.bypass",
+                                              "Plexus Glow: Toggle Bypass All Lighting",
+                                              hotkey_bypass_cb, d);
+    const char *snap_ids[4] = {
+        "plexus_glow.snapshot_a", "plexus_glow.snapshot_b",
+        "plexus_glow.snapshot_c", "plexus_glow.snapshot_d",
+    };
+    const char *snap_labels[4] = {
+        "Plexus Glow: Recall Snapshot A", "Plexus Glow: Recall Snapshot B",
+        "Plexus Glow: Recall Snapshot C", "Plexus Glow: Recall Snapshot D",
+    };
+    for (int i = 0; i < 4; ++i)
+        d->hk_snap[i] = obs_hotkey_register_source(source, snap_ids[i], snap_labels[i],
+                                                   hotkey_snap_cb, d);
     return d;
 }
 
 void comp_destroy(void *data)
 {
     auto *d = static_cast<CompData *>(data);
+    if (d->hk_bypass != OBS_INVALID_HOTKEY_ID)
+        obs_hotkey_unregister(d->hk_bypass);
+    for (int i = 0; i < 4; ++i) {
+        if (d->hk_snap[i] != OBS_INVALID_HOTKEY_ID)
+            obs_hotkey_unregister(d->hk_snap[i]);
+    }
     d->audio.detach();
     obs_enter_graphics();
     d->release_gpu();
@@ -455,21 +395,28 @@ void comp_tick(void *data, float seconds)
 {
     auto *d = static_cast<CompData *>(data);
     d->last_dt = std::clamp(seconds, 0.0f, 0.1f);
-    std::string audio_name;
+    std::string audio_name, audio_uuid;
     {
         std::lock_guard<std::mutex> lk(d->mutex);
         audio_name = d->pending.audio_source_name;
+        audio_uuid = d->pending.audio_source_uuid;
+        if (d->morph_active) {
+            d->morph_elapsed += d->last_dt;
+            if (d->morph_elapsed >= d->morph_duration) {
+                d->pending.look = d->morph_to;
+                d->morph_active = false;
+            }
+        }
     }
-    d->audio.update_attachment(audio_name);
+    std::string res_uuid, res_name;
+    d->audio.update_attachment(audio_name, audio_uuid, &res_uuid, &res_name);
+    if (!res_uuid.empty() && res_uuid != audio_uuid) {
+        std::lock_guard<std::mutex> lk(d->mutex);
+        d->pending.audio_source_uuid = res_uuid;
+        if (!res_name.empty())
+            d->pending.audio_source_name = res_name;
+    }
     d->audio.tick_smooth(d->last_dt);
-}
-
-enum gs_color_space comp_get_color_space(void *data, size_t count,
-                                         const enum gs_color_space *preferred)
-{
-    auto *d = static_cast<CompData *>(data);
-    obs_source_t *target = obs_filter_get_target(d->source);
-    return target ? obs_source_get_color_space(target, count, preferred) : GS_CS_SRGB;
 }
 
 bool comp_preset_changed(obs_properties_t *, obs_property_t *, obs_data_t *s)
@@ -543,6 +490,50 @@ bool add_light_clicked(obs_properties_t *, obs_property_t *, void *data)
     return false;
 }
 
+bool gen_studio_rig_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+    auto *d = static_cast<CompData *>(data);
+    obs_source_t *parent = d && d->source ? obs_filter_get_parent(d->source) : nullptr;
+    obs_scene_t *scene = parent ? obs_scene_from_source(parent) : nullptr;
+    if (!scene)
+        return false;
+    const float cw = static_cast<float>(std::max(1u, obs_source_get_width(parent)));
+    const float ch = static_cast<float>(std::max(1u, obs_source_get_height(parent)));
+    const std::string base = obs_source_get_name(parent);
+
+    auto spawn = [&](const char *suffix, int mode, double kelvin, double ev, double wash,
+                     float px, float py, float sc) {
+        obs_data_t *ld = obs_data_create();
+        obs_data_set_int(ld, "light_mode", mode);
+        obs_data_set_int(ld, "color_mode", 1);
+        obs_data_set_double(ld, "kelvin_temp", kelvin);
+        obs_data_set_double(ld, "brightness_ev", ev);
+        obs_data_set_double(ld, "wash_intensity", wash);
+        obs_data_set_double(ld, "darkness", 1.8);
+        obs_data_set_double(ld, "rays_amount", mode == GLOW_LIGHT_BLINDS ? 0.35 : 0.0);
+        obs_source_t *l = obs_source_create("plexus_glow_light_source", (base + suffix).c_str(), ld, nullptr);
+        obs_data_release(ld);
+        if (!l)
+            return;
+        obs_sceneitem_t *it = obs_scene_add(scene, l);
+        if (it) {
+            obs_transform_info ti{};
+            ti.alignment = OBS_ALIGN_CENTER;
+            ti.pos.x = cw * px;
+            ti.pos.y = ch * py;
+            ti.scale.x = ti.scale.y = std::max(0.45f, ch * sc / 512.0f);
+            obs_sceneitem_set_info2(it, &ti);
+        }
+        obs_source_release(l);
+    };
+
+    // Spawn Back/Rim first, Fill second, Key last so Key is topmost (Primary Key Light [0])!
+    spawn(" Back Rim (3800K)", GLOW_LIGHT_BLINDS, 3800.0, 0.85, 0.0, 0.80f, 0.28f, 0.65f);
+    spawn(" Fill Wash (6500K)", GLOW_LIGHT_WASH, 6500.0, 0.40, 0.32, 0.20f, 0.55f, 0.90f);
+    spawn(" Key Light (5200K)", GLOW_LIGHT_SPOTLIGHT, 5200.0, 0.90, 0.0, 0.50f, 0.38f, 0.72f);
+    return false;
+}
+
 bool add_atmo_clicked(obs_properties_t *, obs_property_t *, void *data)
 {
     auto *d = static_cast<CompData *>(data);
@@ -557,6 +548,61 @@ bool add_atmo_clicked(obs_properties_t *, obs_property_t *, void *data)
     obs_scene_add(scene, atmo);
     obs_source_release(atmo);
     return false;
+}
+
+bool snap_save_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+    auto *d = static_cast<CompData *>(data);
+    if (!d || !d->source)
+        return false;
+    obs_data_t *s = obs_source_get_settings(d->source);
+    const int slot = static_cast<int>(std::clamp<long long>(obs_data_get_int(s, kSnapshotSlot), 0, 3));
+    obs_data_release(s);
+    save_snapshot_slot(d, slot);
+    return false;
+}
+
+bool snap_recall_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+    auto *d = static_cast<CompData *>(data);
+    if (!d || !d->source)
+        return false;
+    obs_data_t *s = obs_source_get_settings(d->source);
+    const int slot = static_cast<int>(std::clamp<long long>(obs_data_get_int(s, kSnapshotSlot), 0, 3));
+    obs_data_release(s);
+    recall_snapshot_slot(d, slot);
+    return false;
+}
+
+void enum_subject_items_recursive(obs_scene_t *scene, obs_properties_t *sc,
+                                  const std::string &prefix, bool is_root, unsigned depth)
+{
+    if (!scene || depth > 16)
+        return;
+    std::vector<obs_sceneitem_t *> items;
+    obs_scene_enum_items(
+        scene,
+        [](obs_scene_t *, obs_sceneitem_t *it, void *param) {
+            obs_sceneitem_addref(it);
+            static_cast<std::vector<obs_sceneitem_t *> *>(param)->push_back(it);
+            return true;
+        },
+        &items);
+    for (obs_sceneitem_t *it : items) {
+        obs_source_t *src = obs_sceneitem_get_source(it);
+        if (src && !is_glow_light_source(src) && !is_glow_atmosphere_source(src)) {
+            const char *lbl = obs_source_get_name(src);
+            const std::string full_lbl = prefix + (lbl && *lbl ? lbl : "Scene Item");
+            if (obs_sceneitem_is_group(it)) {
+                enum_subject_items_recursive(obs_sceneitem_group_get_scene(it), sc,
+                                             full_lbl + " / ", false, depth + 1);
+            } else {
+                const std::string key = subject_setting_key_qualified(scene, it, is_root);
+                obs_properties_add_bool(sc, key.c_str(), full_lbl.c_str());
+            }
+        }
+        obs_sceneitem_release(it);
+    }
 }
 
 bool comp_adv_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s)
@@ -586,30 +632,44 @@ obs_properties_t *comp_properties(void *data)
     }
     obs_property_set_modified_callback(pr, comp_preset_changed);
 
+    obs_properties_add_float_slider(p, kMasterIntensity, "Master Intensity", 0.0, 1.0, 0.01);
+
+    obs_property_t *pp = obs_properties_add_list(p, kPerfProfile, "Performance Profile",
+                                                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(pp, "Eco (180p Fields, 8 Rays, 15 Hz Grid)", 0);
+    obs_property_list_add_int(pp, "Balanced (270p Fields, 16 Rays, 30 Hz Grid)", 1);
+    obs_property_list_add_int(pp, "Quality / Cinematic (360p Fields, 24 Rays, 60 Hz Grid)", 2);
+
+    obs_property_t *dv = obs_properties_add_list(p, kDebugView, "Diagnostic View",
+                                                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(dv, "Final Output", 0);
+    obs_property_list_add_int(dv, "50/50 Before / After Split", 1);
+    obs_property_list_add_int(dv, "Subject / Rim / Light Mask", 2);
+    obs_property_list_add_int(dv, "Dual-Kawase Bloom Field", 3);
+    obs_property_list_add_int(dv, "16x9 Reactive Ambilight Grid", 4);
+    obs_property_list_add_int(dv, "Shadow & God-Rays Field", 5);
+
+    obs_properties_t *sn = obs_properties_create();
+    obs_property_t *sl = obs_properties_add_list(sn, kSnapshotSlot, "Snapshot Slot",
+                                                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(sl, "Snapshot A", 0);
+    obs_property_list_add_int(sl, "Snapshot B", 1);
+    obs_property_list_add_int(sl, "Snapshot C", 2);
+    obs_property_list_add_int(sl, "Snapshot D", 3);
+    obs_property_t *sd = obs_properties_add_float_slider(sn, kSnapshotDuration, "Morph Transition", 0.0, 5.0, 0.05);
+    obs_property_float_set_suffix(sd, " s");
+    obs_properties_add_button2(sn, "btn_snap_save", "Save Current Look to Slot", snap_save_clicked, data);
+    obs_properties_add_button2(sn, "btn_snap_recall", "Morph to Selected Slot", snap_recall_clicked, data);
+    obs_properties_add_group(p, "grp_snapshots", "Live Lighting Snapshots (Hotkeys A-D)", OBS_GROUP_NORMAL, sn);
+
     obs_properties_t *sc = obs_properties_create();
     obs_properties_add_float_slider(sc, kSubjectDepth, "Subject Separation", 0.0, 1.0, 0.01);
     obs_source_t *parent = d && d->source ? obs_filter_get_parent(d->source) : nullptr;
     obs_scene_t *scene = parent ? obs_scene_from_source(parent) : nullptr;
     if (scene) {
-        std::vector<obs_sceneitem_t *> items;
-        obs_scene_enum_items(
-            scene,
-            [](obs_scene_t *, obs_sceneitem_t *it, void *param) {
-                obs_sceneitem_addref(it);
-                static_cast<std::vector<obs_sceneitem_t *> *>(param)->push_back(it);
-                return true;
-            },
-            &items);
-        for (obs_sceneitem_t *it : items) {
-            obs_source_t *src = obs_sceneitem_get_source(it);
-            if (src && !is_glow_light_source(src) && !is_glow_atmosphere_source(src)) {
-                const std::string key = subject_setting_key(it);
-                const char *lbl = obs_source_get_name(src);
-                obs_properties_add_bool(sc, key.c_str(), lbl && *lbl ? lbl : "Scene Item");
-            }
-            obs_sceneitem_release(it);
-        }
+        enum_subject_items_recursive(scene, sc, "", true, 0);
         obs_properties_add_button2(sc, "btn_add_light", "Add Plexus Scene Light", add_light_clicked, data);
+        obs_properties_add_button2(sc, "btn_gen_rig", "Generate 3-Point Studio Rig", gen_studio_rig_clicked, data);
         obs_properties_add_button2(sc, "btn_add_atmo", "Add Plexus Atmosphere", add_atmo_clicked, data);
     }
     obs_properties_add_group(p, "grp_scene", "Scene Setup & Subject", OBS_GROUP_NORMAL, sc);
@@ -686,7 +746,14 @@ obs_properties_t *comp_properties(void *data)
                                                  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
     add_audio_source_entries(al, true, "Off");
     obs_properties_add_float_slider(re, kAudioGain, "Audio Pulse Gain", 0.0, 4.0, 0.05);
-    obs_properties_add_group(p, "grp_reactive", "Reactive Lighting & Audio", OBS_GROUP_NORMAL, re);
+    obs_property_t *bm = obs_properties_add_list(re, kAudioBandMode, "Audio Frequency Band",
+                                                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(bm, "Full Spectrum (RMS)", 0);
+    obs_property_list_add_int(bm, "Bass / Kick (< 180 Hz)", 1);
+    obs_property_list_add_int(bm, "Voice / Midrange (180-2200 Hz)", 2);
+    obs_property_list_add_int(bm, "Treble / Sparkle (> 2200 Hz)", 3);
+    obs_property_list_add_int(bm, "Multi-Band Split (Bass=Glow, Mid=Ambi, High=Rim/Atmo)", 4);
+    obs_properties_add_group(p, "grp_reactive", "Reactive Lighting & 3-Band Audio", OBS_GROUP_NORMAL, re);
 
     obs_properties_t *col = obs_properties_create();
     obs_property_t *ev = obs_properties_add_float_slider(col, kExposure, "Exposure", -3.0, 3.0, 0.05);
@@ -723,842 +790,6 @@ obs_properties_t *comp_properties(void *data)
     return p;
 }
 
-bool run_kawase_pyramid(gs_effect_t *fx,
-                        gs_texture_t *lit_tex,
-                        gs_texture_t *aux_policy_tex,
-                        bool is_highlight,
-                        float threshold,
-                        uint32_t base_w,
-                        uint32_t base_h,
-                        float spread,
-                        gs_texrender_t *down[4],
-                        gs_texrender_t *up[4],
-                        gs_texture_t **out_tex)
-{
-    GlowKawasePlan kp{};
-    glow_plan_kawase(base_w, base_h, spread, &kp);
-    const int lv = std::clamp(kp.levels, 2, 4);
-
-    // Extract
-    ensure_target(down[0], GS_RGBA16F);
-    gs_texrender_reset(down[0]);
-    if (!gs_texrender_begin(down[0], kp.widths[0], kp.heights[0]))
-        return false;
-    gs_ortho(0.0f, static_cast<float>(kp.widths[0]), 0.0f, static_cast<float>(kp.heights[0]), -10.0f, 10.0f);
-    gs_blend_state_push();
-    gs_enable_blending(true);
-    gs_blend_op(GS_BLEND_OP_ADD);
-    gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-    set_tx(fx, "input_tex", lit_tex, lit_tex);
-    set_tx(fx, "aux_policy_tex", aux_policy_tex, lit_tex);
-    set_i(fx, "has_aux_policy", aux_policy_tex ? 1 : 0);
-    set_v2(fx, "texel_size", 1.0f / static_cast<float>(base_w), 1.0f / static_cast<float>(base_h));
-    set_f(fx, "glow_threshold", threshold);
-    const char *ex_tech = is_highlight ? "ExtractHighlight" : "ExtractMonitor";
-    while (gs_effect_loop(fx, ex_tech))
-        gs_draw_sprite(lit_tex, 0, kp.widths[0], kp.heights[0]);
-    gs_blend_state_pop();
-    gs_texrender_end(down[0]);
-
-    // Downsample chain
-    for (int i = 1; i < lv; ++i) {
-        gs_texture_t *prev = gs_texrender_get_texture(down[i - 1]);
-        ensure_target(down[i], GS_RGBA16F);
-        gs_texrender_reset(down[i]);
-        if (!gs_texrender_begin(down[i], kp.widths[i], kp.heights[i]))
-            return false;
-        gs_ortho(0.0f, static_cast<float>(kp.widths[i]), 0.0f, static_cast<float>(kp.heights[i]), -10.0f, 10.0f);
-        gs_blend_state_push();
-        gs_enable_blending(true);
-        gs_blend_op(GS_BLEND_OP_ADD);
-        gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-        set_tx(fx, "input_tex", prev, prev);
-        set_v2(fx, "texel_size", 1.0f / static_cast<float>(kp.widths[i - 1]),
-               1.0f / static_cast<float>(kp.heights[i - 1]));
-        set_f(fx, "spread_offset", kp.spread_offset);
-        while (gs_effect_loop(fx, i == 1 ? "KawaseDownFirst" : "KawaseDown"))
-            gs_draw_sprite(prev, 0, kp.widths[i], kp.heights[i]);
-        gs_blend_state_pop();
-        gs_texrender_end(down[i]);
-    }
-
-    // Upsample & weighted mix back to level 0
-    gs_texture_t *accum = gs_texrender_get_texture(down[lv - 1]);
-    for (int i = lv - 2; i >= 0; --i) {
-        gs_texture_t *curr = gs_texrender_get_texture(down[i]);
-        ensure_target(up[i], GS_RGBA16F);
-        gs_texrender_reset(up[i]);
-        if (!gs_texrender_begin(up[i], kp.widths[i], kp.heights[i]))
-            return false;
-        gs_ortho(0.0f, static_cast<float>(kp.widths[i]), 0.0f, static_cast<float>(kp.heights[i]), -10.0f, 10.0f);
-        gs_blend_state_push();
-        gs_enable_blending(true);
-        gs_blend_op(GS_BLEND_OP_ADD);
-        gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-        set_tx(fx, "input_tex", accum, accum);
-        set_tx(fx, "prev_tex", curr, curr);
-        set_v2(fx, "texel_size", 1.0f / static_cast<float>(kp.widths[i + 1]),
-               1.0f / static_cast<float>(kp.heights[i + 1]));
-        set_f(fx, "spread_offset", kp.spread_offset);
-        set_f(fx, "mix_curr_weight", kp.weights[i + 1]);
-        set_f(fx, "mix_prev_weight", kp.weights[i]);
-        while (gs_effect_loop(fx, "KawaseUpMix"))
-            gs_draw_sprite(accum, 0, kp.widths[i], kp.heights[i]);
-        gs_blend_state_pop();
-        gs_texrender_end(up[i]);
-        accum = gs_texrender_get_texture(up[i]);
-    }
-    *out_tex = accum;
-    return accum != nullptr;
-}
-
-void comp_render(void *data, gs_effect_t *)
-{
-    auto *d = static_cast<CompData *>(data);
-    obs_source_t *raw_target = obs_filter_get_target(d->source);
-    obs_source_t *parent = obs_filter_get_parent(d->source);
-    if (!raw_target || !parent || !d->comp_fx || !d->field_fx || !d->react_fx) {
-        obs_source_skip_video_filter(d->source);
-        return;
-    }
-
-    const uint32_t w = obs_source_get_base_width(raw_target);
-    const uint32_t h = obs_source_get_base_height(raw_target);
-    if (w == 0 || h == 0) {
-        obs_source_skip_video_filter(d->source);
-        return;
-    }
-
-    CompSnapshot snap;
-    {
-        std::lock_guard<std::mutex> lk(d->mutex);
-        snap = d->pending;
-    }
-
-    const enum gs_color_space cs = comp_get_color_space(d, 0, nullptr);
-    const enum gs_color_format fmt = pick_target_format(cs);
-    const bool srgb = is_srgb_space(cs);
-
-    obs_scene_t *scene = obs_scene_from_source(parent);
-    const bool is_scene_mode = (scene != nullptr && raw_target == parent);
-
-    // Resolve up to 3 Scene Lights (lights[0] = Primary Key Light) & Atmosphere presence
-    ResolvedSceneLight lights[kMaxSceneLights]{};
-    size_t light_count = 0;
-    if (scene) {
-        light_count = resolve_scene_lights(scene, w, h, snap.subject_depth,
-                                           snap.shadow_enabled ? snap.shadow_opacity : 0.0f,
-                                           snap.shadow_follow, snap.shadow_scale,
-                                           snap.shadow_distance, snap.shadow_angle_deg,
-                                           snap.shadow_softness, lights);
-    }
-    const ResolvedSceneLight &light = lights[0];
-    const bool has_lights = (light_count > 0);
-    const bool has_atmo_src = scene && scene_has_atmosphere(scene);
-
-    // Build tone uniforms and fast neutral check
-    float tint_rgb[3]{};
-    obs_abgr_to_rgb_floats(snap.tint_abgr, tint_rgb);
-    GlowToneInput ti{};
-    ti.global_exposure_ev = snap.exposure_ev;
-    ti.subject_exposure_ev = snap.subject_exposure_ev;
-    ti.background_exposure_ev = snap.background_exposure_ev;
-    ti.brightness = snap.brightness;
-    ti.contrast = snap.contrast;
-    ti.saturation = snap.saturation;
-    ti.vibrance = snap.vibrance;
-    ti.tint_r = tint_rgb[0];
-    ti.tint_g = tint_rgb[1];
-    ti.tint_b = tint_rgb[2];
-    ti.has_subject = is_scene_mode && !snap.subject_keys.empty();
-    GlowToneUniforms tu{};
-    glow_build_tone_uniforms(&ti, &tu);
-
-    const bool screen_active = (snap.screen_mode > 0 && snap.screen_opacity > 0.001f);
-    const bool rim_active = (snap.rim_enabled && snap.rim_opacity > 0.001f && snap.rim_size > 0.001f);
-    const bool shadow_active = (snap.shadow_enabled && snap.shadow_opacity > 0.001f && is_scene_mode);
-    const bool react_active = (!snap.reactive_source_name.empty() &&
-                               (snap.reactive_strength > 0.001f || snap.follow_brightness ||
-                                snap.rim_source_color > 0.001f || snap.shadow_source_color > 0.001f ||
-                                snap.rim_follow_mode == 1));
-    const bool match_active = (snap.color_match > 0.001f);
-
-    if (tu.is_neutral && !screen_active && !rim_active && !shadow_active &&
-        !react_active && !match_active && !has_lights && !has_atmo_src &&
-        snap.light_wrap <= 0.001f) {
-        obs_source_skip_video_filter(d->source);
-        return;
-    }
-
-    // Build scene layer plan (zero shadow scene clones!)
-    ScenePlan plan;
-    bool captured_scene = false;
-    bool has_aux_policy = false;
-    gs_texture_t *color_ref_prev = d->color_ref_has_history
-                                       ? gs_texrender_get_texture(d->color_ref_hist_rt[d->color_ref_idx])
-                                       : nullptr;
-
-    GlowRimInput rim_in{};
-    rim_in.manual_angle_deg = snap.rim_angle_deg;
-    rim_in.rim_size = snap.rim_size;
-    rim_in.canvas_w = static_cast<float>(w);
-    rim_in.canvas_h = static_cast<float>(h);
-    rim_in.rim_style = snap.rim_style;
-    if (snap.rim_follow_mode == 2 && light.present) {
-        rim_in.has_link = true;
-        rim_in.linked_angle_deg = light.direction_deg;
-        rim_in.link_weight = 1.0f;
-    } else if (snap.rim_follow_mode == 1 && d->reactive_centroid_valid) {
-        rim_in.has_link = true;
-        rim_in.linked_angle_deg = d->reactive_centroid_angle_deg;
-        rim_in.link_weight = 1.0f;
-    }
-    GlowRimUniforms ru{};
-    glow_build_rim_uniforms(&rim_in, &ru);
-
-    if (is_scene_mode) {
-        build_scene_plan(scene, snap.subject_keys, plan);
-        has_aux_policy = plan.has_aux_policy;
-        captured_scene = capture_scene_layers(plan, d->comp_fx, w, h, fmt,
-                                              snap.rim_ignore_borders, ru.reach_x, ru.reach_y,
-                                              snap.reactive_bg,
-                                              color_ref_prev, d->color_ref_has_history,
-                                              d->base_rt, d->cov_rt, d->aux_policy_rt,
-                                              d->protected_rt, d->bg_ref_rt, d->item_scratch_pool);
-        plan.release();
-    } else {
-        // Direct Filter Mode (works on a standalone webcam/VTuber OR behind another filter!)
-        captured_scene = capture_filter_input(d->source, d->base_rt, w, h, fmt);
-        if (captured_scene) {
-            gs_texture_t *src_t = gs_texrender_get_texture(d->base_rt);
-            ensure_target(d->cov_rt, GS_RGBA);
-            gs_texrender_reset(d->cov_rt);
-            if (gs_texrender_begin(d->cov_rt, w, h)) {
-                const vec4 zero = {0.0f, 0.0f, 0.0f, 0.0f};
-                gs_clear(GS_CLEAR_COLOR, &zero, 0.0f, 0);
-                gs_ortho(0.0f, static_cast<float>(w), 0.0f, static_cast<float>(h), -100.0f, 100.0f);
-                gs_blend_state_push();
-                gs_enable_blending(true);
-                gs_blend_op(GS_BLEND_OP_ADD);
-                gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-                set_tx(d->comp_fx, "scene_tex", src_t, src_t);
-                while (gs_effect_loop(d->comp_fx, "DirectCoverage"))
-                    gs_draw_sprite(src_t, 0, w, h);
-                gs_blend_state_pop();
-                gs_texrender_end(d->cov_rt);
-            }
-        }
-    }
-
-    if (!captured_scene) {
-        obs_source_skip_video_filter(d->source);
-        return;
-    }
-
-    gs_texture_t *base_tex = gs_texrender_get_texture(d->base_rt);
-    gs_texture_t *cov_tex = gs_texrender_get_texture(d->cov_rt);
-    if (!base_tex || !cov_tex) {
-        obs_source_skip_video_filter(d->source);
-        return;
-    }
-
-    // 1) Reactive Spatial Ambilight & Stats Analysis
-    GlowReactiveParams rp{
-        d->last_dt,
-        snap.reactive_smoothing,
-        d->audio.smooth_rms.load(std::memory_order_relaxed),
-        d->audio.smooth_peak.load(std::memory_order_relaxed),
-        snap.audio_gain,
-    };
-    GlowReactiveTiming rt_time{};
-    glow_compute_reactive_timing(&rp, &rt_time);
-
-    gs_texture_t *reactive_spatial_tex = nullptr;
-    gs_texture_t *reactive_stats_tex = nullptr;
-    if (react_active) {
-        gs_texture_t *r_src = nullptr;
-        if (render_external_source_safe(d->source, snap.reactive_source_name,
-                                        d->reactive_input_rt, 64, 36, fmt, &r_src)) {
-            const int next = 1 - d->reactive_idx;
-            ensure_target(d->reactive_spatial_rt[next], GS_RGBA16F);
-            ensure_target(d->reactive_stats_rt[next], GS_RGBA16F);
-            gs_texture_t *prev_sp = d->reactive_has_history
-                                        ? gs_texrender_get_texture(d->reactive_spatial_rt[d->reactive_idx])
-                                        : r_src;
-            gs_texture_t *prev_st = d->reactive_has_history
-                                        ? gs_texrender_get_texture(d->reactive_stats_rt[d->reactive_idx])
-                                        : r_src;
-
-            gs_texrender_reset(d->reactive_spatial_rt[next]);
-            if (gs_texrender_begin(d->reactive_spatial_rt[next], 16, 9)) {
-                gs_ortho(0.0f, 16.0f, 0.0f, 9.0f, -10.0f, 10.0f);
-                gs_blend_state_push();
-                gs_blend_op(GS_BLEND_OP_ADD);
-                gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-                set_tx(d->react_fx, "source_tex", r_src, r_src);
-                set_tx(d->react_fx, "prev_tex", prev_sp, r_src);
-                set_i(d->react_fx, "source_is_srgb", srgb ? 1 : 0);
-                set_i(d->react_fx, "has_history", d->reactive_has_history ? 1 : 0);
-                set_f(d->react_fx, "attack_alpha", rt_time.attack_alpha);
-                set_f(d->react_fx, "release_alpha", rt_time.release_alpha);
-                while (gs_effect_loop(d->react_fx, "SpatialAnalyze"))
-                    gs_draw_sprite(r_src, 0, 16, 9);
-                gs_blend_state_pop();
-                gs_texrender_end(d->reactive_spatial_rt[next]);
-            }
-
-            gs_texrender_reset(d->reactive_stats_rt[next]);
-            if (gs_texrender_begin(d->reactive_stats_rt[next], 4, 1)) {
-                gs_ortho(0.0f, 4.0f, 0.0f, 1.0f, -10.0f, 10.0f);
-                gs_blend_state_push();
-                gs_blend_op(GS_BLEND_OP_ADD);
-                gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-                set_tx(d->react_fx, "source_tex", r_src, r_src);
-                set_tx(d->react_fx, "prev_tex", prev_st, r_src);
-                set_i(d->react_fx, "source_is_srgb", srgb ? 1 : 0);
-                set_i(d->react_fx, "has_history", d->reactive_has_history ? 1 : 0);
-                set_f(d->react_fx, "attack_alpha", rt_time.attack_alpha);
-                set_f(d->react_fx, "exposure_up_alpha", rt_time.exposure_up_alpha);
-                set_f(d->react_fx, "exposure_down_alpha", rt_time.exposure_down_alpha);
-                set_f(d->react_fx, "max_darken", snap.follow_darken);
-                set_f(d->react_fx, "max_brighten", snap.follow_brighten);
-                while (gs_effect_loop(d->react_fx, "GlobalStatsAnalyze"))
-                    gs_draw_sprite(r_src, 0, 4, 1);
-                gs_blend_state_pop();
-                gs_texrender_end(d->reactive_stats_rt[next]);
-            }
-
-            d->reactive_idx = next;
-            d->reactive_has_history = true;
-            reactive_spatial_tex = gs_texrender_get_texture(d->reactive_spatial_rt[next]);
-            reactive_stats_tex = gs_texrender_get_texture(d->reactive_stats_rt[next]);
-
-            // Tiny 4x1 stage readback only when Rim tracks Reactive Source Centroid
-            if (snap.rim_follow_mode == 1 && reactive_stats_tex) {
-                if (!d->stats_stage)
-                    d->stats_stage = gs_stagesurface_create(4, 1, GS_RGBA16F);
-                if (d->stats_stage) {
-                    gs_stage_texture(d->stats_stage, reactive_stats_tex);
-                    uint8_t *ptr = nullptr;
-                    uint32_t ls = 0;
-                    if (gs_stagesurface_map(d->stats_stage, &ptr, &ls)) {
-                        // Slot (3,0) in GS_RGBA16F = 3 * 8 bytes = offset 24: (cx, cy, angle_rad, conf)
-                        uint16_t raw[4]{};
-                        std::memcpy(raw, ptr + 24, sizeof(raw));
-                        gs_stagesurface_unmap(d->stats_stage);
-                        const float ang_rad = half_to_float(raw[2]);
-                        const float conf = half_to_float(raw[3]);
-                        if (std::isfinite(ang_rad) && std::isfinite(conf) && conf > 0.02f) {
-                            const float target_deg = ang_rad * 57.295779513f;
-                            if (!d->reactive_centroid_valid) {
-                                d->reactive_centroid_angle_deg = target_deg;
-                                d->reactive_centroid_valid = true;
-                            } else {
-                                float delta = target_deg - d->reactive_centroid_angle_deg;
-                                while (delta > 180.0f)
-                                    delta -= 360.0f;
-                                while (delta < -180.0f)
-                                    delta += 360.0f;
-                                d->reactive_centroid_angle_deg += delta * std::clamp(rt_time.attack_alpha, 0.05f, 1.0f);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2) Color Match 1x1 Reference Analysis
-    gs_texture_t *color_ref_tex = nullptr;
-    if (match_active) {
-        gs_texture_t *ref_src = nullptr;
-        if (!snap.ref_source_name.empty()) {
-            render_external_source_safe(d->source, snap.ref_source_name,
-                                        d->color_ref_input_rt, 64, 36, GS_RGBA, &ref_src);
-        } else if (d->bg_ref_rt) {
-            ref_src = gs_texrender_get_texture(d->bg_ref_rt);
-        } else {
-            ref_src = base_tex;
-        }
-        if (ref_src) {
-            const int next = 1 - d->color_ref_idx;
-            ensure_target(d->color_ref_hist_rt[next], GS_RGBA);
-            gs_texture_t *prev_r = d->color_ref_has_history
-                                       ? gs_texrender_get_texture(d->color_ref_hist_rt[d->color_ref_idx])
-                                       : ref_src;
-            gs_texrender_reset(d->color_ref_hist_rt[next]);
-            if (gs_texrender_begin(d->color_ref_hist_rt[next], 1, 1)) {
-                gs_ortho(0.0f, 1.0f, 0.0f, 1.0f, -10.0f, 10.0f);
-                gs_blend_state_push();
-                gs_blend_op(GS_BLEND_OP_ADD);
-                gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-                set_tx(d->react_fx, "source_tex", ref_src, ref_src);
-                set_tx(d->react_fx, "prev_tex", prev_r, ref_src);
-                set_i(d->react_fx, "has_history", d->color_ref_has_history ? 1 : 0);
-                set_f(d->react_fx, "ref_alpha", 0.14f);
-                while (gs_effect_loop(d->react_fx, "ColorRefAnalyze"))
-                    gs_draw_sprite(ref_src, 0, 1, 1);
-                gs_blend_state_pop();
-                gs_texrender_end(d->color_ref_hist_rt[next]);
-            }
-            d->color_ref_idx = next;
-            d->color_ref_has_history = true;
-            color_ref_tex = gs_texrender_get_texture(d->color_ref_hist_rt[next]);
-        }
-    }
-
-    // 3) Procedural Foliage Canopy / Custom Image Gobo texture for Primary Key Light
-    gs_texture_t *gobo_tex = nullptr;
-    GlowSpotlightUniforms su{};
-    if (light.present) {
-        glow_build_spotlight_uniforms(&light.input, &su);
-        if (su.gobo_mode == 1 && d->canopy_fx) {
-            gobo_tex = ensure_canopy_texture(d->canopy_fx, light,
-                                             glow_animation_seconds());
-        } else if (su.gobo_mode == 5) {
-            gobo_tex = light.custom_gobo_tex;
-        }
-    }
-
-    // 4) Downsampled 80x45 Subject Grid for Atmosphere CPU bounce/push/splash
-    if (has_atmo_src && d->atmo_fx && ti.has_subject) {
-        ensure_target(d->subject_grid_rt, GS_RGBA);
-        gs_texrender_reset(d->subject_grid_rt);
-        if (gs_texrender_begin(d->subject_grid_rt, GLOW_SUBJECT_GRID_W, GLOW_SUBJECT_GRID_H)) {
-            gs_ortho(0.0f, static_cast<float>(GLOW_SUBJECT_GRID_W),
-                     0.0f, static_cast<float>(GLOW_SUBJECT_GRID_H), -10.0f, 10.0f);
-            gs_blend_state_push();
-            gs_blend_op(GS_BLEND_OP_ADD);
-            gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-            set_tx(d->atmo_fx, "coverage_tex", cov_tex, cov_tex);
-            while (gs_effect_loop(d->atmo_fx, "SubjectGrid"))
-                gs_draw_sprite(cov_tex, 0, GLOW_SUBJECT_GRID_W, GLOW_SUBJECT_GRID_H);
-            gs_blend_state_pop();
-            gs_texrender_end(d->subject_grid_rt);
-
-            gs_texture_t *gt = gs_texrender_get_texture(d->subject_grid_rt);
-            if (gt) {
-                if (!d->subject_grid_stage)
-                    d->subject_grid_stage = gs_stagesurface_create(GLOW_SUBJECT_GRID_W, GLOW_SUBJECT_GRID_H, GS_RGBA);
-                if (d->subject_grid_stage) {
-                    gs_stage_texture(d->subject_grid_stage, gt);
-                    uint8_t *mapped = nullptr;
-                    uint32_t ls = 0;
-                    if (gs_stagesurface_map(d->subject_grid_stage, &mapped, &ls)) {
-                        d->subject_grid_cpu.resize(GLOW_SUBJECT_GRID_W * GLOW_SUBJECT_GRID_H);
-                        for (uint32_t gy = 0; gy < GLOW_SUBJECT_GRID_H; ++gy) {
-                            const uint8_t *row = mapped + gy * ls;
-                            for (uint32_t gx = 0; gx < GLOW_SUBJECT_GRID_W; ++gx) {
-                                d->subject_grid_cpu[gy * GLOW_SUBJECT_GRID_W + gx] =
-                                    static_cast<float>(row[gx * 4]) / 255.0f;
-                            }
-                        }
-                        d->has_subject_grid = true;
-                        gs_stagesurface_unmap(d->subject_grid_stage);
-                    }
-                }
-            }
-        }
-    } else {
-        d->has_subject_grid = false;
-    }
-
-    // 5) Render 3D Depth-Participating Atmosphere + Particle Cast-Light field
-    bool atmo_rendered = false;
-    bool has_particle_light = false;
-    if (has_atmo_src && d->atmo_fx) {
-        AtmosphereRenderCtx actx;
-        actx.atmo_fx = d->atmo_fx;
-        actx.coverage_tex = cov_tex;
-        actx.scene_tex = base_tex;
-        actx.canvas_w = w;
-        actx.canvas_h = h;
-        actx.subject_plane_scale = su.subject_plane_scale > 0.1f ? su.subject_plane_scale
-                                                                 : (1.0f - 0.45f * snap.subject_depth);
-        actx.has_subject = ti.has_subject;
-        actx.light = light.present ? &light : nullptr;
-        actx.subject_grid_80x45 = d->has_subject_grid ? d->subject_grid_cpu.data() : nullptr;
-        actx.has_subject_grid = d->has_subject_grid;
-        actx.audio_boost = rt_time.audio_boost;
-        actx.audio_flash = rt_time.audio_flash;
-        atmo_rendered = render_scene_atmosphere(scene, actx, d->atmo_rt, d->atmo_light_rt,
-                                                &has_particle_light, fmt);
-    }
-
-    // 6) Linked 3D Drop Shadow Field (270p)
-    gs_texture_t *shadow_field_tex = nullptr;
-    if (shadow_active && light.present && snap.shadow_follow) {
-        const uint32_t sh = std::min(h, 270u);
-        const uint32_t sw = std::max(1u, static_cast<uint32_t>(static_cast<uint64_t>(w) * sh / h));
-        ensure_target(d->shadow_rt[0], GS_RGBA);
-        ensure_target(d->shadow_rt[1], GS_RGBA);
-
-        gs_texrender_reset(d->shadow_rt[0]);
-        if (gs_texrender_begin(d->shadow_rt[0], sw, sh)) {
-            gs_ortho(0.0f, static_cast<float>(sw), 0.0f, static_cast<float>(sh), -10.0f, 10.0f);
-            gs_blend_state_push();
-            gs_blend_op(GS_BLEND_OP_ADD);
-            gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-            set_tx(d->field_fx, "coverage_tex", cov_tex, cov_tex);
-            set_v2(d->field_fx, "texel_size", 1.0f / static_cast<float>(sw), 1.0f / static_cast<float>(sh));
-            set_v2(d->field_fx, "canvas_size", static_cast<float>(w), static_cast<float>(h));
-            set_f(d->field_fx, "subject_plane_scale", su.subject_plane_scale);
-            set_v2(d->field_fx, "light_emitter", su.emitter_uv[0], su.emitter_uv[1]);
-            set_f(d->field_fx, "shadow_follow", su.shadow_follow);
-            set_f(d->field_fx, "shadow_scale", su.shadow_scale);
-            set_v2(d->field_fx, "shadow_offset", su.shadow_offset[0], su.shadow_offset[1]);
-            while (gs_effect_loop(d->field_fx, "ShadowCapture"))
-                gs_draw_sprite(cov_tex, 0, sw, sh);
-            gs_blend_state_pop();
-            gs_texrender_end(d->shadow_rt[0]);
-
-            for (int axis = 0; axis < 2; ++axis) {
-                gs_texture_t *in_s = gs_texrender_get_texture(d->shadow_rt[axis]);
-                gs_texrender_reset(d->shadow_rt[1 - axis]);
-                if (gs_texrender_begin(d->shadow_rt[1 - axis], sw, sh)) {
-                    gs_ortho(0.0f, static_cast<float>(sw), 0.0f, static_cast<float>(sh), -10.0f, 10.0f);
-                    gs_blend_state_push();
-                    gs_blend_op(GS_BLEND_OP_ADD);
-                    gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-                    set_tx(d->field_fx, "input_tex", in_s, in_s);
-                    set_v2(d->field_fx, "shadow_blur_step",
-                           axis == 0 ? (1.0f / static_cast<float>(sw)) : 0.0f,
-                           axis == 1 ? (1.0f / static_cast<float>(sh)) : 0.0f);
-                    set_f(d->field_fx, "shadow_blur_sigma", su.shadow_blur_sigma);
-                    while (gs_effect_loop(d->field_fx, "ShadowBlur"))
-                        gs_draw_sprite(in_s, 0, sw, sh);
-                    gs_blend_state_pop();
-                    gs_texrender_end(d->shadow_rt[1 - axis]);
-                }
-            }
-            shadow_field_tex = gs_texrender_get_texture(d->shadow_rt[0]);
-        }
-    }
-
-    // 7) Volumetric God Rays (270p)
-    gs_texture_t *rays_tex = nullptr;
-    if (light.present && su.rays_amount > 0.001f) {
-        const uint32_t rh = std::min(h, 270u);
-        const uint32_t rw = std::max(1u, static_cast<uint32_t>(static_cast<uint64_t>(w) * rh / h));
-        ensure_target(d->rays_rt, GS_RGBA);
-        gs_texrender_reset(d->rays_rt);
-        if (gs_texrender_begin(d->rays_rt, rw, rh)) {
-            gs_ortho(0.0f, static_cast<float>(rw), 0.0f, static_cast<float>(rh), -10.0f, 10.0f);
-            gs_blend_state_push();
-            gs_blend_op(GS_BLEND_OP_ADD);
-            gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-            set_tx(d->field_fx, "coverage_tex", cov_tex, cov_tex);
-            set_tx(d->field_fx, "canopy_tex", gobo_tex, cov_tex);
-            set_i(d->field_fx, "has_canopy", gobo_tex ? 1 : 0);
-            set_i(d->field_fx, "custom_gobo_style", light.custom_gobo_style);
-            set_v2(d->field_fx, "canvas_size", static_cast<float>(w), static_cast<float>(h));
-            set_f(d->field_fx, "subject_plane_scale", su.subject_plane_scale);
-            set_v2(d->field_fx, "light_pos", su.position_uv[0], su.position_uv[1]);
-            set_v2(d->field_fx, "light_emitter", su.emitter_uv[0], su.emitter_uv[1]);
-            set_v3(d->field_fx, "light_axis", su.axis);
-            set_f(d->field_fx, "light_height", su.height);
-            set_v2(d->field_fx, "light_travel", su.light_travel[0], su.light_travel[1]);
-            set_f(d->field_fx, "light_size", su.size);
-            set_f(d->field_fx, "light_softness", su.softness);
-            set_i(d->field_fx, "light_mode", su.light_mode);
-            set_i(d->field_fx, "gobo_mode", su.gobo_mode);
-            set_f(d->field_fx, "gobo_scale", su.gobo_scale);
-            set_f(d->field_fx, "gobo_amount", su.gobo_amount);
-            set_f(d->field_fx, "slat_count", su.slat_count);
-            set_f(d->field_fx, "slat_open", su.slat_open);
-            set_f(d->field_fx, "slat_fan", su.slat_fan);
-            set_f(d->field_fx, "caustic_time", su.caustic_time);
-            set_f(d->field_fx, "light_coverage_full", su.coverage_full);
-            set_f(d->field_fx, "rays_width", su.rays_width);
-            set_f(d->field_fx, "rays_detail", su.rays_detail);
-            set_f(d->field_fx, "rays_time", su.rays_time);
-            set_f(d->field_fx, "rays_drift", su.rays_drift);
-            set_f(d->field_fx, "rays_opposing", su.rays_opposing);
-            set_f(d->field_fx, "rays_fading", su.rays_fading);
-            while (gs_effect_loop(d->field_fx, "GodRaysCapture"))
-                gs_draw_sprite(cov_tex, 0, rw, rh);
-            gs_blend_state_pop();
-            gs_texrender_end(d->rays_rt);
-            rays_tex = gs_texrender_get_texture(d->rays_rt);
-        }
-    }
-
-    // 8) PrepareAndLight pass -> lit_rt (GS_RGBA16F linear HDR!)
-    ensure_target(d->lit_rt, GS_RGBA16F);
-    gs_texrender_reset(d->lit_rt);
-    if (!gs_texrender_begin(d->lit_rt, w, h)) {
-        obs_source_skip_video_filter(d->source);
-        return;
-    }
-    gs_ortho(0.0f, static_cast<float>(w), 0.0f, static_cast<float>(h), -100.0f, 100.0f);
-    gs_blend_state_push();
-    gs_enable_blending(true);
-    gs_blend_op(GS_BLEND_OP_ADD);
-    gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-
-    float rim_rgb[3]{};
-    obs_abgr_to_rgb_floats(snap.rim_color_abgr, rim_rgb);
-    gs_texture_t *p_light_tex = has_particle_light && d->atmo_light_rt
-                                    ? gs_texrender_get_texture(d->atmo_light_rt)
-                                    : nullptr;
-
-    set_tx(d->comp_fx, "scene_tex", base_tex, base_tex);
-    set_tx(d->comp_fx, "coverage_tex", cov_tex, base_tex);
-    set_tx(d->comp_fx, "reactive_spatial_tex", reactive_spatial_tex, base_tex);
-    set_tx(d->comp_fx, "reactive_stats_tex", reactive_stats_tex, base_tex);
-    set_tx(d->comp_fx, "color_ref_tex", color_ref_tex, base_tex);
-    set_tx(d->comp_fx, "shadow_field_tex", shadow_field_tex, base_tex);
-    set_tx(d->comp_fx, "canopy_tex", gobo_tex, base_tex);
-    set_tx(d->comp_fx, "particle_light_tex", p_light_tex, base_tex);
-
-    set_v2(d->comp_fx, "canvas_size", static_cast<float>(w), static_cast<float>(h));
-    set_i(d->comp_fx, "input_is_srgb", srgb ? 1 : 0);
-    set_i(d->comp_fx, "output_is_srgb", srgb ? 1 : 0);
-    set_i(d->comp_fx, "has_subject", ti.has_subject ? 1 : 0);
-    set_f(d->comp_fx, "global_gain", tu.global_gain);
-    set_f(d->comp_fx, "subject_gain", tu.subject_gain);
-    set_f(d->comp_fx, "background_gain", tu.background_gain);
-    set_f(d->comp_fx, "color_match", snap.color_match);
-    set_i(d->comp_fx, "use_color_ref", color_ref_tex ? 1 : 0);
-
-    set_f(d->comp_fx, "reactive_strength", snap.reactive_strength);
-    set_i(d->comp_fx, "reactive_background", snap.reactive_bg ? 1 : 0);
-    set_i(d->comp_fx, "has_reactive", reactive_spatial_tex ? 1 : 0);
-    set_f(d->comp_fx, "follow_amount", snap.follow_brightness ? 1.0f : 0.0f);
-    set_i(d->comp_fx, "follow_background", snap.follow_bg ? 1 : 0);
-    set_f(d->comp_fx, "audio_boost", rt_time.audio_boost);
-    set_f(d->comp_fx, "audio_flash", rt_time.audio_flash);
-
-    set_i(d->comp_fx, "rim_enabled", rim_active ? 1 : 0);
-    set_i(d->comp_fx, "rim_style", snap.rim_style);
-    set_f(d->comp_fx, "rim_size", snap.rim_size);
-    set_f(d->comp_fx, "rim_opacity", snap.rim_opacity);
-    set_f(d->comp_fx, "rim_brightness", snap.rim_brightness);
-    set_f(d->comp_fx, "rim_contrast", snap.rim_contrast);
-    set_v3(d->comp_fx, "rim_color", rim_rgb);
-    set_f(d->comp_fx, "rim_source_color", snap.rim_source_color);
-    set_f(d->comp_fx, "rim_source_sat", snap.rim_source_sat);
-    set_i(d->comp_fx, "rim_blend_mode", snap.rim_blend);
-    set_v2(d->comp_fx, "rim_axis_single", ru.axis_single[0], ru.axis_single[1]);
-    set_v2(d->comp_fx, "rim_axis_left", ru.axis_left[0], ru.axis_left[1]);
-    set_v2(d->comp_fx, "rim_axis_right", ru.axis_right[0], ru.axis_right[1]);
-
-    set_i(d->comp_fx, "light_active", light.present ? 1 : 0);
-    set_i(d->comp_fx, "light_mode", su.light_mode);
-    set_i(d->comp_fx, "gobo_mode", su.gobo_mode);
-    set_f(d->comp_fx, "subject_plane_scale", light.present ? su.subject_plane_scale : (1.0f - 0.45f * snap.subject_depth));
-    set_v2(d->comp_fx, "light_pos", su.position_uv[0], su.position_uv[1]);
-    set_v2(d->comp_fx, "light_emitter", su.emitter_uv[0], su.emitter_uv[1]);
-    set_v3(d->comp_fx, "light_axis", su.axis);
-    set_f(d->comp_fx, "light_height", su.height);
-    set_v2(d->comp_fx, "light_travel", su.light_travel[0], su.light_travel[1]);
-    set_f(d->comp_fx, "light_size", su.size);
-    set_f(d->comp_fx, "light_softness", su.softness);
-    set_f(d->comp_fx, "light_falloff", su.falloff);
-    set_f(d->comp_fx, "light_brightness_ev", su.brightness_ev);
-    set_f(d->comp_fx, "light_darkness", su.darkness);
-    set_f(d->comp_fx, "light_energy", su.light_energy);
-    set_f(d->comp_fx, "light_surface_opacity", su.surface_opacity);
-    set_f(d->comp_fx, "light_opacity", su.light_opacity);
-    set_f(d->comp_fx, "light_coverage_full", su.coverage_full);
-    set_v3(d->comp_fx, "light_color", su.light_color_lin);
-    set_v3(d->comp_fx, "light_edge_color", su.edge_color_lin);
-    set_f(d->comp_fx, "wash_intensity", su.wash_intensity);
-    set_i(d->comp_fx, "wash_blend_mode", su.wash_blend);
-    set_f(d->comp_fx, "gobo_scale", su.gobo_scale);
-    set_f(d->comp_fx, "gobo_amount", su.gobo_amount);
-    set_f(d->comp_fx, "slat_count", su.slat_count);
-    set_f(d->comp_fx, "slat_open", su.slat_open);
-    set_f(d->comp_fx, "slat_fan", su.slat_fan);
-    set_f(d->comp_fx, "caustic_time", su.caustic_time);
-    set_i(d->comp_fx, "has_canopy", gobo_tex ? 1 : 0);
-    set_i(d->comp_fx, "custom_gobo_style", light.custom_gobo_style);
-    set_v3(d->comp_fx, "leaf_shadow_color", su.leaf_shadow_color_lin);
-    set_v3(d->comp_fx, "leaf_tint", su.leaf_tint_lin);
-    set_f(d->comp_fx, "leaf_shadow_level", light.leaf_shadow_level);
-    set_f(d->comp_fx, "leaf_edge_amount", light.leaf_edge_amount);
-    set_f(d->comp_fx, "leaf_variation", light.leaf_variation);
-
-    set_f(d->comp_fx, "shadow_amount", shadow_active ? snap.shadow_opacity : 0.0f);
-    set_f(d->comp_fx, "shadow_follow", light.present ? su.shadow_follow : 0.0f);
-    set_f(d->comp_fx, "shadow_scale", light.present ? su.shadow_scale : snap.shadow_scale);
-    const float sh_ang = snap.shadow_angle_deg * 0.0174532925f;
-    set_v2(d->comp_fx, "shadow_offset",
-           light.present ? su.shadow_offset[0] : (std::sin(sh_ang) * snap.shadow_distance),
-           light.present ? su.shadow_offset[1] : (-std::cos(sh_ang) * snap.shadow_distance));
-    set_f(d->comp_fx, "shadow_softness", snap.shadow_softness);
-    set_i(d->comp_fx, "has_shadow_field", shadow_field_tex ? 1 : 0);
-    set_f(d->comp_fx, "shadow_source_color", snap.shadow_source_color);
-
-    set_i(d->comp_fx, "has_particle_light", p_light_tex ? 1 : 0);
-    set_v2(d->comp_fx, "particle_light_texel",
-           1.0f / static_cast<float>(std::max(1u, w / 4)),
-           1.0f / static_cast<float>(std::max(1u, h / 4)));
-
-    while (gs_effect_loop(d->comp_fx, "PrepareAndLight"))
-        gs_draw_sprite(base_tex, 0, w, h);
-
-    gs_blend_state_pop();
-    gs_texrender_end(d->lit_rt);
-
-    gs_texrender_t *cur_lit_rt = d->lit_rt;
-    gs_texture_t *lit_tex = gs_texrender_get_texture(cur_lit_rt);
-    if (!lit_tex) {
-        obs_source_skip_video_filter(d->source);
-        return;
-    }
-
-    // 8b) Multi-Light Studio Rig: composite additional Scene Lights (2nd & 3rd) in linear HDR!
-    if (light_count >= 2) {
-        const double now_sec = glow_animation_seconds();
-        for (size_t li = 1; li < light_count; ++li) {
-            const ResolvedSceneLight &xl = lights[li];
-            GlowSpotlightUniforms xu{};
-            glow_build_spotlight_uniforms(&xl.input, &xu);
-            gs_texture_t *xg_tex = nullptr;
-            if (xu.gobo_mode == 1 && d->canopy_fx)
-                xg_tex = ensure_canopy_texture(d->canopy_fx, xl, now_sec);
-            else if (xu.gobo_mode == 5)
-                xg_tex = xl.custom_gobo_tex;
-
-            gs_texrender_t *dst_rt = (cur_lit_rt == d->lit_rt) ? d->lit_extra_rt : d->lit_rt;
-            ensure_target(dst_rt, GS_RGBA16F);
-            if (cur_lit_rt == d->lit_rt)
-                d->lit_extra_rt = dst_rt;
-            else
-                d->lit_rt = dst_rt;
-
-            gs_texrender_reset(dst_rt);
-            if (!gs_texrender_begin(dst_rt, w, h))
-                break;
-            gs_ortho(0.0f, static_cast<float>(w), 0.0f, static_cast<float>(h), -100.0f, 100.0f);
-            gs_blend_state_push();
-            gs_enable_blending(true);
-            gs_blend_op(GS_BLEND_OP_ADD);
-            gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-
-            set_tx(d->comp_fx, "lit_tex", lit_tex, base_tex);
-            set_tx(d->comp_fx, "scene_tex", base_tex, base_tex);
-            set_tx(d->comp_fx, "coverage_tex", cov_tex, base_tex);
-            set_tx(d->comp_fx, "canopy_tex", xg_tex, base_tex);
-            set_tx(d->comp_fx, "color_ref_tex", color_ref_tex, base_tex);
-
-            set_i(d->comp_fx, "light_active", 1);
-            set_i(d->comp_fx, "light_mode", xu.light_mode);
-            set_i(d->comp_fx, "gobo_mode", xu.gobo_mode);
-            set_f(d->comp_fx, "subject_plane_scale", xu.subject_plane_scale);
-            set_v2(d->comp_fx, "light_pos", xu.position_uv[0], xu.position_uv[1]);
-            set_v2(d->comp_fx, "light_emitter", xu.emitter_uv[0], xu.emitter_uv[1]);
-            set_v3(d->comp_fx, "light_axis", xu.axis);
-            set_f(d->comp_fx, "light_height", xu.height);
-            set_v2(d->comp_fx, "light_travel", xu.light_travel[0], xu.light_travel[1]);
-            set_f(d->comp_fx, "light_size", xu.size);
-            set_f(d->comp_fx, "light_softness", xu.softness);
-            set_f(d->comp_fx, "light_falloff", xu.falloff);
-            set_f(d->comp_fx, "light_brightness_ev", xu.brightness_ev);
-            set_f(d->comp_fx, "light_energy", xu.light_energy);
-            set_f(d->comp_fx, "light_surface_opacity", xu.surface_opacity);
-            set_f(d->comp_fx, "light_opacity", xu.light_opacity);
-            set_f(d->comp_fx, "light_coverage_full", xu.coverage_full);
-            set_v3(d->comp_fx, "light_color", xu.light_color_lin);
-            set_v3(d->comp_fx, "light_edge_color", xu.edge_color_lin);
-            set_f(d->comp_fx, "wash_intensity", xu.wash_intensity);
-            set_i(d->comp_fx, "wash_blend_mode", xu.wash_blend);
-            set_f(d->comp_fx, "gobo_scale", xu.gobo_scale);
-            set_f(d->comp_fx, "gobo_amount", xu.gobo_amount);
-            set_f(d->comp_fx, "slat_count", xu.slat_count);
-            set_f(d->comp_fx, "slat_open", xu.slat_open);
-            set_f(d->comp_fx, "slat_fan", xu.slat_fan);
-            set_f(d->comp_fx, "caustic_time", xu.caustic_time);
-            set_i(d->comp_fx, "has_canopy", xg_tex ? 1 : 0);
-            set_i(d->comp_fx, "custom_gobo_style", xl.custom_gobo_style);
-
-            while (gs_effect_loop(d->comp_fx, "ApplyExtraLight"))
-                gs_draw_sprite(lit_tex, 0, w, h);
-
-            gs_blend_state_pop();
-            gs_texrender_end(dst_rt);
-
-            cur_lit_rt = dst_rt;
-            lit_tex = gs_texrender_get_texture(cur_lit_rt);
-            if (!lit_tex)
-                break;
-        }
-        if (!lit_tex) {
-            obs_source_skip_video_filter(d->source);
-            return;
-        }
-    }
-
-    // 9) Dual-Kawase HDR Light-Field Pyramid
-    gs_texture_t *aux_policy_tex = (has_aux_policy && d->aux_policy_rt)
-                                       ? gs_texrender_get_texture(d->aux_policy_rt)
-                                       : nullptr;
-    gs_texture_t *bloom_tex = nullptr;
-    gs_texture_t *hi_tex = nullptr;
-    if (screen_active) {
-        run_kawase_pyramid(d->field_fx, lit_tex, aux_policy_tex, false, snap.screen_threshold,
-                           w, h, snap.screen_spread, d->bloom_down, d->bloom_up, &bloom_tex);
-        if (snap.screen_mode == GLOW_SCREEN_GLOW) {
-            run_kawase_pyramid(d->field_fx, lit_tex, aux_policy_tex, true, snap.screen_threshold,
-                               w, h, snap.screen_spread, d->hi_down, d->hi_up, &hi_tex);
-        }
-    }
-
-    // 10) FinishComposite — draw directly into OBS output!
-    gs_texture_t *atmo_tex = atmo_rendered && d->atmo_rt ? gs_texrender_get_texture(d->atmo_rt) : nullptr;
-    gs_texture_t *prot_tex = is_scene_mode && d->protected_rt ? gs_texrender_get_texture(d->protected_rt) : nullptr;
-
-    set_tx(d->comp_fx, "lit_tex", lit_tex, lit_tex);
-    set_tx(d->comp_fx, "aux_policy_tex", aux_policy_tex, lit_tex);
-    set_tx(d->comp_fx, "coverage_tex", cov_tex, lit_tex);
-    set_tx(d->comp_fx, "bloom_tex", bloom_tex, lit_tex);
-    set_tx(d->comp_fx, "highlight_tex", hi_tex ? hi_tex : bloom_tex, lit_tex);
-    set_tx(d->comp_fx, "rays_tex", rays_tex, lit_tex);
-    set_tx(d->comp_fx, "atmo_tex", atmo_tex, lit_tex);
-    set_tx(d->comp_fx, "protected_tex", prot_tex, lit_tex);
-
-    set_i(d->comp_fx, "input_is_srgb", srgb ? 1 : 0);
-    set_i(d->comp_fx, "output_is_srgb", srgb ? 1 : 0);
-    set_i(d->comp_fx, "has_subject", ti.has_subject ? 1 : 0);
-    set_i(d->comp_fx, "has_aux_policy", aux_policy_tex ? 1 : 0);
-    set_i(d->comp_fx, "screen_mode", snap.screen_mode);
-    set_f(d->comp_fx, "screen_intensity", snap.screen_intensity);
-    set_f(d->comp_fx, "screen_opacity", snap.screen_opacity);
-    set_f(d->comp_fx, "screen_contrast", snap.screen_contrast);
-    set_f(d->comp_fx, "light_wrap", snap.light_wrap);
-    set_f(d->comp_fx, "audio_boost", rt_time.audio_boost);
-    set_f(d->comp_fx, "audio_flash", rt_time.audio_flash);
-
-    set_i(d->comp_fx, "has_rays", rays_tex ? 1 : 0);
-    set_f(d->comp_fx, "rays_amount", light.present ? su.rays_amount : 0.0f);
-    set_v3(d->comp_fx, "light_color", su.light_color_lin);
-    set_f(d->comp_fx, "light_opacity", light.present ? su.light_opacity : 0.0f);
-    set_f(d->comp_fx, "light_energy", light.present ? su.light_energy : 0.0f);
-
-    set_i(d->comp_fx, "has_atmo", atmo_tex ? 1 : 0);
-    set_i(d->comp_fx, "has_protected", prot_tex ? 1 : 0);
-
-    set_v4(d->comp_fx, "tone_brightness_curve", tu.brightness_curve);
-    set_v4(d->comp_fx, "tone_contrast_curve", tu.contrast_curve);
-    set_v2(d->comp_fx, "tone_darken", tu.darken_response[0], tu.darken_response[1]);
-    set_v3(d->comp_fx, "tone_tint_low", tu.tint_low);
-    set_v3(d->comp_fx, "tone_tint_rise", tu.tint_rise);
-    set_f(d->comp_fx, "tone_brightness", tu.brightness);
-    set_f(d->comp_fx, "tone_contrast", tu.contrast);
-    set_f(d->comp_fx, "tone_saturation", tu.saturation_gain);
-    set_f(d->comp_fx, "tone_vibrance", tu.vibrance);
-    set_i(d->comp_fx, "tone_white_tint", tu.is_white_tint ? 1 : 0);
-
-    gs_blend_state_push();
-    gs_enable_blending(true);
-    gs_blend_op(GS_BLEND_OP_ADD);
-    gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-    while (gs_effect_loop(d->comp_fx, "FinishComposite"))
-        gs_draw_sprite(lit_tex, 0, w, h);
-    gs_blend_state_pop();
-}
-
 } // namespace
 
 void register_plexus_glow_compositor_filter()
@@ -1566,7 +797,7 @@ void register_plexus_glow_compositor_filter()
     static obs_source_info info{};
     info.id = kSourceId;
     info.type = OBS_SOURCE_TYPE_FILTER;
-    info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW;
+    info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB;
     info.get_name = [](void *) { return obs_module_text("Compositor.Name"); };
     info.create = comp_create;
     info.destroy = comp_destroy;

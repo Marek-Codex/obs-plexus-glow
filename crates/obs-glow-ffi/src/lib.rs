@@ -4,12 +4,13 @@
 
 use std::ffi::{c_char, CStr};
 
+use glow_core::audio::{AudioAnalyzer, AudioBands};
 use glow_core::canopy::{
     canopy_preset, canopy_shuffle_seed, generate_canopy, CanopyMesh, CanopyParams,
 };
 use glow_core::color::{
-    build_tone_uniforms, compute_reactive_timing, ReactiveParams, ReactiveTiming, ToneInput,
-    ToneUniforms,
+    build_tone_uniforms, compute_reactive_timing, kelvin_to_srgb, oklab_lerp_rgba, ReactiveParams,
+    ReactiveTiming, ToneInput, ToneUniforms,
 };
 use glow_core::lighting::{
     build_rim_uniforms, build_spotlight_uniforms, plan_kawase, KawasePlan, RimInput, RimUniforms,
@@ -27,6 +28,71 @@ pub unsafe extern "C" fn glow_build_tone_uniforms(input: *const ToneInput, out: 
         return;
     }
     *out = build_tone_uniforms(&*input);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glow_oklab_lerp_rgba(a: *const f32, b: *const f32, t: f32, out: *mut f32) {
+    if a.is_null() || b.is_null() || out.is_null() {
+        return;
+    }
+    let sa = std::slice::from_raw_parts(a, 4);
+    let sb = std::slice::from_raw_parts(b, 4);
+    let res = oklab_lerp_rgba(
+        [sa[0], sa[1], sa[2], sa[3]],
+        [sb[0], sb[1], sb[2], sb[3]],
+        t,
+    );
+    std::ptr::copy_nonoverlapping(res.as_ptr(), out, 4);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glow_kelvin_to_srgb(kelvin: f32, tint_gm: f32, out_rgb: *mut f32) {
+    if out_rgb.is_null() {
+        return;
+    }
+    let res = kelvin_to_srgb(kelvin, tint_gm);
+    std::ptr::copy_nonoverlapping(res.as_ptr(), out_rgb, 3);
+}
+
+#[no_mangle]
+pub extern "C" fn glow_audio_create(sample_rate: f32) -> *mut AudioAnalyzer {
+    Box::into_raw(Box::new(AudioAnalyzer::new(sample_rate)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glow_audio_destroy(a: *mut AudioAnalyzer) {
+    if !a.is_null() {
+        drop(Box::from_raw(a));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glow_audio_process_f32(
+    a: *mut AudioAnalyzer,
+    samples: *const f32,
+    count: usize,
+    sample_rate: f32,
+) {
+    if a.is_null() || samples.is_null() || count == 0 {
+        return;
+    }
+    let slice = std::slice::from_raw_parts(samples, count);
+    (*a).process_f32(slice, sample_rate);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glow_audio_silence(a: *mut AudioAnalyzer) {
+    if !a.is_null() {
+        (*a).silence();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glow_audio_read_bands(a: *const AudioAnalyzer, out: *mut AudioBands) {
+    if a.is_null() || out.is_null() {
+        return;
+    }
+    *out = (*a).bands();
 }
 
 #[no_mangle]

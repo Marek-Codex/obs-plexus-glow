@@ -44,7 +44,7 @@ void collect_items_recursive(obs_scene_t *scene,
 
         const SourcePolicy own_policy = query_source_policy(src);
         const SourcePolicy effective = compose_policy(parent_policy, own_policy);
-        const std::string key = subject_setting_key(item);
+        const std::string key = subject_setting_key_qualified(scene, item, depth == 0);
         const bool is_subj = parent_is_subject || (subject_keys.find(key) != subject_keys.end());
 
         matrix4 local_draw{};

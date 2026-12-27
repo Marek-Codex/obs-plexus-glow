@@ -29,7 +29,7 @@ bool obs_module_load(void)
     register_plexus_glow_light_source();
     register_plexus_glow_atmosphere_source();
     register_plexus_glow_compositor_filter();
-    blog(LOG_INFO, "[obs-plexus-glow] Loaded Plexus Glow v1.0.0 (4 entries)");
+    blog(LOG_INFO, "[obs-plexus-glow] Loaded Plexus Glow v1.1.0 (4 entries)");
     return true;
 }
 

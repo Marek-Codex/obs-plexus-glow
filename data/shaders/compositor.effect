@@ -67,7 +67,11 @@ uniform int has_reactive = 0;
 uniform float follow_amount = 0.0;
 uniform int follow_background = 0;
 uniform float audio_boost = 1.0;
+uniform float rim_audio_boost = 1.0;
+uniform float ambilight_audio_boost = 1.0;
 uniform float audio_flash = 0.0;
+uniform float master_intensity = 1.0;
+uniform int debug_view = 0; // 0=Final, 1=Split50/50, 2=SubjectRimMask, 3=BloomField, 4=ReactiveGrid, 5=ShadowRays
 
 // Rim Light (5 styles: 0=1Soft, 1=2Soft, 2=1Sharp, 3=2Sharp, 4=360 Halo)
 uniform int rim_enabled = 0;
@@ -546,7 +550,7 @@ float4 PSPrepareAndLight(VertData v) : TARGET
                 float3 sat_rc = max(lerp(float3(rl, rl, rl), r_light.rgb, rim_source_sat), 0.0);
                 r_col = lerp(r_col, sat_rc, saturate(rim_source_color * r_light.a));
             }
-            float boost = 1.0 + clamp(rim_brightness, 0.0, 10.0) * audio_boost + audio_flash * 1.25;
+            float boost = 1.0 + clamp(rim_brightness, 0.0, 10.0) * rim_audio_boost + audio_flash * 1.25;
             float3 base_enc = enc_blend(subj_lin);
             float3 top_enc = enc_blend(r_col * min(boost, 1.5));
             float3 blended = dec_blend(apply_blend_mode(base_enc, top_enc, rim_blend_mode));
@@ -696,7 +700,7 @@ float4 PSPrepareAndLight(VertData v) : TARGET
 
     // Spatial Ambilight Reactive Coloring (coverage_rt.a already encodes per-item reactive weight)
     if (has_reactive != 0 && reactive_strength > 0.001) {
-        float amt = reactive_strength * audio_boost * r_light.a * r_weight;
+        float amt = reactive_strength * ambilight_audio_boost * r_light.a * r_weight;
         if (amt > 0.001) {
             float shade = luma709(max(lin, 0.0));
             float chroma = saturate((max(r_light.r, max(r_light.g, r_light.b)) -
@@ -982,4 +986,49 @@ float4 PSFinishComposite(VertData v) : TARGET
 
 technique FinishComposite {
     pass { vertex_shader = VSDefault(v); pixel_shader = PSFinishComposite(v); }
+}
+
+// -------------------------------------------------------------------------
+// Technique 7: PresentDebugOrMix (Master Intensity + 6 Diagnostic Views, <= 7 tex)
+//   1: scene_tex (unlit base)
+//   2: lit_tex (final composited result)
+//   3: coverage_tex (packed masks)
+//   4: bloom_tex (Dual-Kawase field)
+//   5: reactive_spatial_tex (16x9 ambilight grid)
+//   6: shadow_field_tex
+//   7: rays_tex
+// -------------------------------------------------------------------------
+float4 PSPresentDebugOrMix(VertData v) : TARGET
+{
+    float4 orig = scene_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+    float4 final_px = lit_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+    if (debug_view == 1) {
+        // 50/50 Before/After Split Screen with subtle #3CA0FF divider
+        if (abs(v.uv.x - 0.5) < 0.0018)
+            return float4(0.235, 0.627, 1.0, 1.0);
+        return (v.uv.x < 0.5) ? orig : final_px;
+    }
+    if (debug_view == 2) {
+        // Subject (cyan/red) + Rim Boundary (green) + Light Receive (blue)
+        float4 cov = coverage_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+        return float4(cov.r, cov.g, cov.b, 1.0);
+    }
+    if (debug_view == 3) {
+        float3 bf = max(bloom_tex.SampleLevel(linear_clamp, v.uv, 0.0).rgb, 0.0);
+        return float4(encode_out(bf / (1.0 + bf)), 1.0);
+    }
+    if (debug_view == 4) {
+        float4 sp = reactive_spatial_tex.SampleLevel(linear_clamp, v.uv, 0.0);
+        return float4(encode_out(max(sp.rgb, 0.0)), 1.0);
+    }
+    if (debug_view == 5) {
+        float sh = shadow_field_tex.SampleLevel(linear_clamp, v.uv, 0.0).r;
+        float ry = rays_tex.SampleLevel(linear_clamp, v.uv, 0.0).r;
+        return float4(saturate(sh), saturate(ry), saturate(ry * 0.65), 1.0);
+    }
+    return lerp(orig, final_px, saturate(master_intensity));
+}
+
+technique PresentDebugOrMix {
+    pass { vertex_shader = VSDefault(v); pixel_shader = PSPresentDebugOrMix(v); }
 }

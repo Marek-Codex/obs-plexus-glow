@@ -30,6 +30,20 @@ enum {
     GLOW_LIGHT_CUSTOM_GOBO  = 7,
 };
 
+/* Animated Light Behaviors (9 dynamic modes + Static) */
+enum {
+    GLOW_BEHAVIOR_NONE        = 0,
+    GLOW_BEHAVIOR_CANDLE      = 1,
+    GLOW_BEHAVIOR_FAULTY_NEON = 2,
+    GLOW_BEHAVIOR_LIGHTNING   = 3,
+    GLOW_BEHAVIOR_POLICE      = 4,
+    GLOW_BEHAVIOR_BREATHING   = 5,
+    GLOW_BEHAVIOR_TELEVISION  = 6,
+    GLOW_BEHAVIOR_LIGHTHOUSE  = 7,
+    GLOW_BEHAVIOR_TRAFFIC     = 8,
+    GLOW_BEHAVIOR_AQUARIUM    = 9,
+};
+
 /* Rim styles */
 enum {
     GLOW_RIM_ONE_SOFT   = 0,
@@ -133,17 +147,45 @@ typedef struct GlowToneUniforms {
 } GlowToneUniforms;
 
 void glow_build_tone_uniforms(const GlowToneInput *input, GlowToneUniforms *out);
+void glow_oklab_lerp_rgba(const float a[4], const float b[4], float t, float out[4]);
+void glow_kelvin_to_srgb(float kelvin, float tint_gm, float out_rgb[3]);
+
+/* =========================================================================
+ * 3-Band Audio Crossover DSP & Beat Detection
+ * ========================================================================= */
+
+typedef struct GlowAudioBands {
+    float rms;
+    float peak;
+    float bass;
+    float mid;
+    float treble;
+    float beat;
+} GlowAudioBands;
+
+typedef struct GlowAudioAnalyzer GlowAudioAnalyzer;
+
+GlowAudioAnalyzer *glow_audio_create(float sample_rate);
+void               glow_audio_destroy(GlowAudioAnalyzer *a);
+void               glow_audio_process_f32(GlowAudioAnalyzer *a, const float *samples, size_t count, float sample_rate);
+void               glow_audio_silence(GlowAudioAnalyzer *a);
+void               glow_audio_read_bands(const GlowAudioAnalyzer *a, GlowAudioBands *out);
 
 /* =========================================================================
  * Reactive Smoothing
  * ========================================================================= */
 
 typedef struct GlowReactiveParams {
-    float dt_sec;
-    float smoothing_0_100;
-    float audio_rms;
-    float audio_peak;
-    float audio_gain;
+    float   dt_sec;
+    float   smoothing_0_100;
+    float   audio_rms;
+    float   audio_peak;
+    float   audio_bass;
+    float   audio_mid;
+    float   audio_treble;
+    float   audio_beat;
+    float   audio_gain;
+    int32_t band_mode;
 } GlowReactiveParams;
 
 typedef struct GlowReactiveTiming {
@@ -152,6 +194,9 @@ typedef struct GlowReactiveTiming {
     float exposure_up_alpha;
     float exposure_down_alpha;
     float audio_boost;
+    float rim_audio_boost;
+    float ambilight_audio_boost;
+    float atmo_audio_boost;
     float audio_flash;
 } GlowReactiveTiming;
 
@@ -203,6 +248,10 @@ typedef struct GlowSpotlightInput {
     float   rays_drift;
     float   rays_opposing;
     float   rays_fading;
+    int32_t behavior_mode;
+    float   behavior_speed;
+    float   behavior_amount;
+    float   behavior_phase;
     double  time_sec;
 } GlowSpotlightInput;
 

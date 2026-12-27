@@ -55,29 +55,52 @@ bool add_audio_cb(void *data, obs_source_t *source)
     return true;
 }
 
+void zero_audio_blocks(AudioMeterState *m)
+{
+    m->block_rms.store(0.0f, std::memory_order_relaxed);
+    m->block_peak.store(0.0f, std::memory_order_relaxed);
+    m->block_bass.store(0.0f, std::memory_order_relaxed);
+    m->block_mid.store(0.0f, std::memory_order_relaxed);
+    m->block_treble.store(0.0f, std::memory_order_relaxed);
+    m->block_beat.store(0.0f, std::memory_order_relaxed);
+}
+
 void audio_capture_cb(void *param, obs_source_t *, const struct audio_data *audio, bool muted)
 {
     auto *m = static_cast<AudioMeterState *>(param);
-    if (!m || muted || !audio || audio->frames == 0 || !audio->data[0]) {
-        if (m) {
-            m->block_rms.store(0.0f, std::memory_order_relaxed);
-            m->block_peak.store(0.0f, std::memory_order_relaxed);
-        }
+    if (!m)
+        return;
+    m->last_callback_ns.store(os_gettime_ns(), std::memory_order_relaxed);
+    if (muted || !audio || audio->frames == 0 || !audio->data[0]) {
+        zero_audio_blocks(m);
+        std::lock_guard<std::mutex> lk(m->dsp_mutex);
+        if (m->analyzer)
+            glow_audio_silence(m->analyzer);
         return;
     }
     const auto *samples = reinterpret_cast<const float *>(audio->data[0]);
     const uint32_t n = audio->frames;
-    double sum_sq = 0.0;
-    float peak = 0.0f;
-    for (uint32_t i = 0; i < n; ++i) {
-        const float s = std::fabs(samples[i]);
-        if (s > peak)
-            peak = s;
-        sum_sq += static_cast<double>(s) * static_cast<double>(s);
+    float sr = 48000.0f;
+    struct obs_audio_info oai{};
+    if (obs_get_audio_info(&oai) && oai.samples_per_sec >= 8000)
+        sr = static_cast<float>(oai.samples_per_sec);
+
+    GlowAudioBands b{};
+    {
+        std::lock_guard<std::mutex> lk(m->dsp_mutex);
+        if (!m->analyzer)
+            m->analyzer = glow_audio_create(sr);
+        if (m->analyzer) {
+            glow_audio_process_f32(m->analyzer, samples, n, sr);
+            glow_audio_read_bands(m->analyzer, &b);
+        }
     }
-    const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(n)));
-    m->block_rms.store(rms, std::memory_order_relaxed);
-    m->block_peak.store(peak, std::memory_order_relaxed);
+    m->block_rms.store(b.rms, std::memory_order_relaxed);
+    m->block_peak.store(b.peak, std::memory_order_relaxed);
+    m->block_bass.store(b.bass, std::memory_order_relaxed);
+    m->block_mid.store(b.mid, std::memory_order_relaxed);
+    m->block_treble.store(b.treble, std::memory_order_relaxed);
+    m->block_beat.store(b.beat, std::memory_order_relaxed);
 }
 
 } // namespace
@@ -173,17 +196,52 @@ bool source_tree_contains(obs_source_t *root, obs_source_t *needle)
     return ctx.found;
 }
 
+obs_source_t *resolve_source_by_name_or_uuid(const std::string &name,
+                                             const std::string &uuid,
+                                             std::string *out_uuid,
+                                             std::string *out_name)
+{
+    obs_source_t *src = nullptr;
+    if (!uuid.empty()) {
+        src = obs_get_source_by_uuid(uuid.c_str());
+        if (src && obs_source_removed(src)) {
+            obs_source_release(src);
+            src = nullptr;
+        }
+    }
+    if (!src && !name.empty()) {
+        src = obs_get_source_by_name(name.c_str());
+        if (src && obs_source_removed(src)) {
+            obs_source_release(src);
+            src = nullptr;
+        }
+    }
+    if (src) {
+        if (out_uuid) {
+            const char *u = obs_source_get_uuid(src);
+            *out_uuid = u ? u : "";
+        }
+        if (out_name) {
+            const char *n = obs_source_get_name(src);
+            *out_name = n ? n : "";
+        }
+    }
+    return src;
+}
+
 bool render_external_source_safe(obs_source_t *self_source, const std::string &name,
+                                 const std::string &uuid,
                                  gs_texrender_t *&slot, uint32_t out_w, uint32_t out_h,
                                  enum gs_color_format fmt, gs_texture_t **out_tex,
+                                 std::string *out_resolved_uuid,
                                  uint32_t *out_src_w, uint32_t *out_src_h)
 {
     if (out_tex)
         *out_tex = nullptr;
-    if (name.empty() || out_w == 0 || out_h == 0)
+    if ((name.empty() && uuid.empty()) || out_w == 0 || out_h == 0)
         return false;
 
-    obs_source_t *ext = obs_get_source_by_name(name.c_str());
+    obs_source_t *ext = resolve_source_by_name_or_uuid(name, uuid, out_resolved_uuid, nullptr);
     if (!ext)
         return false;
 
@@ -317,18 +375,53 @@ bool is_compositor_capturing_base()
     return g_compositor_capturing_base;
 }
 
-void AudioMeterState::update_attachment(const std::string &desired_name)
+void AudioMeterState::update_attachment(const std::string &desired_name,
+                                        const std::string &desired_uuid,
+                                        std::string *out_resolved_uuid,
+                                        std::string *out_resolved_name)
 {
-    if (desired_name == attached_name && (desired_name.empty() || attached))
-        return;
+    // Periodically validate weak ref (handles delete+recreate under same name and renames!).
+    if (attached && weak) {
+        obs_source_t *cur = obs_weak_source_get_source(weak);
+        const bool alive = cur && !obs_source_removed(cur);
+        const bool same_target = alive && (
+            (!desired_uuid.empty() && desired_uuid == attached_uuid) ||
+            (desired_uuid.empty() && desired_name == attached_name));
+        if (same_target && (!desired_name.empty() || !desired_uuid.empty())) {
+            if (cur) {
+                const char *n = obs_source_get_name(cur);
+                if (n && *n)
+                    attached_name = n;
+                if (out_resolved_name)
+                    *out_resolved_name = attached_name;
+                if (out_resolved_uuid)
+                    *out_resolved_uuid = attached_uuid;
+                obs_source_release(cur);
+            }
+            return;
+        }
+        if (cur)
+            obs_source_release(cur);
+    }
+
     detach();
-    attached_name = desired_name;
-    if (desired_name.empty())
+    if (desired_name.empty() && desired_uuid.empty())
         return;
-    obs_source_t *src = obs_get_source_by_name(desired_name.c_str());
+
+    std::string res_uuid, res_name;
+    obs_source_t *src = resolve_source_by_name_or_uuid(desired_name, desired_uuid,
+                                                       &res_uuid, &res_name);
     if (!src)
         return;
+    attached_uuid = res_uuid;
+    attached_name = res_name;
+    if (out_resolved_uuid)
+        *out_resolved_uuid = res_uuid;
+    if (out_resolved_name)
+        *out_resolved_name = res_name;
+
     weak = obs_source_get_weak_source(src);
+    last_callback_ns.store(os_gettime_ns(), std::memory_order_relaxed);
     obs_source_add_audio_capture_callback(src, audio_capture_cb, this);
     obs_source_release(src);
     attached = true;
@@ -337,15 +430,31 @@ void AudioMeterState::update_attachment(const std::string &desired_name)
 void AudioMeterState::tick_smooth(float dt_sec)
 {
     const float dt = std::clamp(dt_sec, 0.0f, 0.1f);
-    const float rms = block_rms.load(std::memory_order_relaxed);
-    const float peak = block_peak.load(std::memory_order_relaxed);
-    const float cur_r = smooth_rms.load(std::memory_order_relaxed);
-    const float cur_p = smooth_peak.load(std::memory_order_relaxed);
+    // 120 ms silence timeout when audio callbacks stop arriving (source muted/stopped/disconnected).
+    const uint64_t last_ns = last_callback_ns.load(std::memory_order_relaxed);
+    const uint64_t now_ns = os_gettime_ns();
+    if (attached && last_ns > 0 && (now_ns - last_ns) > 120000000ULL) {
+        zero_audio_blocks(this);
+        std::lock_guard<std::mutex> lk(dsp_mutex);
+        if (analyzer)
+            glow_audio_silence(analyzer);
+    }
 
-    const float ar = (rms > cur_r) ? (1.0f - std::exp(-dt / 0.035f)) : (1.0f - std::exp(-dt / 0.18f));
-    const float ap = (peak > cur_p) ? (1.0f - std::exp(-dt / 0.015f)) : (1.0f - std::exp(-dt / 0.25f));
-    smooth_rms.store(cur_r + (rms - cur_r) * ar, std::memory_order_relaxed);
-    smooth_peak.store(cur_p + (peak - cur_p) * ap, std::memory_order_relaxed);
+    auto smooth_pair = [&](std::atomic<float> &blk, std::atomic<float> &sm,
+                           float tau_up, float tau_dn) {
+        const float v = blk.load(std::memory_order_relaxed);
+        const float c = sm.load(std::memory_order_relaxed);
+        const float tau = (v > c) ? tau_up : tau_dn;
+        const float a = 1.0f - std::exp(-dt / tau);
+        sm.store(c + (v - c) * a, std::memory_order_relaxed);
+    };
+
+    smooth_pair(block_rms, smooth_rms, 0.035f, 0.18f);
+    smooth_pair(block_peak, smooth_peak, 0.015f, 0.25f);
+    smooth_pair(block_bass, smooth_bass, 0.025f, 0.16f);
+    smooth_pair(block_mid, smooth_mid, 0.030f, 0.18f);
+    smooth_pair(block_treble, smooth_treble, 0.020f, 0.14f);
+    smooth_pair(block_beat, smooth_beat, 0.010f, 0.12f);
 }
 
 void AudioMeterState::detach()
@@ -363,10 +472,20 @@ void AudioMeterState::detach()
     }
     attached = false;
     attached_name.clear();
-    block_rms.store(0.0f, std::memory_order_relaxed);
-    block_peak.store(0.0f, std::memory_order_relaxed);
+    attached_uuid.clear();
+    last_callback_ns.store(0, std::memory_order_relaxed);
+    zero_audio_blocks(this);
     smooth_rms.store(0.0f, std::memory_order_relaxed);
     smooth_peak.store(0.0f, std::memory_order_relaxed);
+    smooth_bass.store(0.0f, std::memory_order_relaxed);
+    smooth_mid.store(0.0f, std::memory_order_relaxed);
+    smooth_treble.store(0.0f, std::memory_order_relaxed);
+    smooth_beat.store(0.0f, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(dsp_mutex);
+    if (analyzer) {
+        glow_audio_destroy(analyzer);
+        analyzer = nullptr;
+    }
 }
 
 bool sceneitem_visible_or_hiding(obs_sceneitem_t *item)
@@ -391,6 +510,26 @@ std::string subject_setting_key(obs_sceneitem_t *item)
     if (!item)
         return {};
     return "subject_" + std::to_string(obs_sceneitem_get_id(item));
+}
+
+std::string subject_setting_key_qualified(obs_scene_t *scene, obs_sceneitem_t *item,
+                                          bool is_root_scene)
+{
+    if (!item)
+        return {};
+    if (is_root_scene || !scene)
+        return subject_setting_key(item);
+    obs_source_t *ss = obs_scene_get_source(scene);
+    const char *id_str = ss ? obs_source_get_uuid(ss) : nullptr;
+    if (!id_str || !*id_str)
+        id_str = ss ? obs_source_get_name(ss) : "grp";
+    std::string tag = id_str ? id_str : "grp";
+    for (char &c : tag) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_'))
+            c = '_';
+    }
+    return "subject_grp_" + tag + "_" + std::to_string(obs_sceneitem_get_id(item));
 }
 
 bool is_glow_light_source(obs_source_t *src)
